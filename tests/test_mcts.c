@@ -649,6 +649,62 @@ typedef struct {
 static const size_t EXACT_TABLES[] = {0, ENTRIES, 0, 5};
 
 /**
+ * @brief A visited, unproven node whose position is over, as equal hashes can
+ *        cause, is proven and not expanded.
+ */
+static void test_over_leaf(void)
+{
+    hr_board b;
+    hr_rng rng;
+    int found = 0;
+    hr_rng_seed(&rng, 10);
+    CHECK(hr_board_init(&b, 1) == HR_OK);
+
+    for (int g = 0; g < 100000 && found < 100; g++) {
+        hr_pos p, over;
+        hr_mcts s;
+        CHECK(hr_pos_init(&p, &b, 2) == HR_OK);
+        random_position(&b, &p, 2, 1 + (int)hr_rng_below(&rng, 8), &rng);
+        if (hr_pos_decided(&p) != HR_NOBODY)
+            continue;
+        uint32_t n = (uint32_t)hr_pos_actions(&b, &p, NULL, 0);
+        /* No room beyond the root and its children. */
+        CHECK(hr_mcts_init(&s, &b, &p, arena, n + 1, (uint64_t)g) == HR_OK);
+
+        uint32_t target = 0;
+        for (uint32_t i = 1; i <= n && target == 0; i++) {
+            over = p;
+            CHECK(hr_pos_apply(&b, &over, (hr_action)arena[i].action) ==
+                  HR_OK);
+            if (hr_pos_is_over(&over))
+                target = i;
+        }
+        if (target == 0)
+            continue;
+        found++;
+
+        /* Make it the only child worth a visit, as if visited before. */
+        arena[0].visits = n;
+        for (uint32_t i = 1; i <= n; i++) {
+            arena[i].visits = 1;
+            arena[i].proven = i == target ? 0 : 1u + (unsigned)(p.turn ^ 1);
+        }
+        hr_mcts_node untouched;
+        memset(&arena[n + 1], 0x5A, sizeof untouched);
+        memcpy(&untouched, &arena[n + 1], sizeof untouched);
+
+        CHECK(hr_mcts_run(&s, 1) == 1);
+        CHECK(s.used == n + 1);
+        CHECK(arena[target].visits == 2);
+        CHECK(arena[target].children == 0);
+        CHECK(arena[target].proven ==
+              1u + (unsigned)hr_pos_decided(&over));
+        CHECK(memcmp(&arena[n + 1], &untouched, sizeof untouched) == 0);
+    }
+    CHECK(found == 100);
+}
+
+/**
  * @brief Searches a position until it is proven and compares with the solver.
  *
  * @param b A board of radius 2 or less.
@@ -786,6 +842,7 @@ int main(void)
     test_tables();
     test_decided_root();
     test_reproducible();
+    test_over_leaf();
     test_exact_small();
     test_exact_endgames();
     test_against_random();

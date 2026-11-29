@@ -115,11 +115,16 @@ static void record(const hr_mcts *search, const hr_mcts_node *node,
 }
 
 /**
- * @brief Gives a node its children, if the node array has room for them.
+ * @brief Gives a node its children, if there are any and the node array has
+ *        room for them.
+ *
+ * A visited node that is not proven normally has a game in progress. If two
+ * positions have the same hash, the game may be over; there is nothing to
+ * expand then.
  *
  * @param search The search.
  * @param node   A node without children.
- * @param pos    The position of the node, with a game in progress.
+ * @param pos    The position of the node.
  * @return `true` if the node was expanded.
  */
 static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
@@ -128,7 +133,7 @@ static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
     size_t count =
         hr_pos_actions(&search->board, pos, actions, HR_MAX_MOVES);
 
-    if (count > search->capacity - search->used)
+    if (count == 0 || count > search->capacity - search->used)
         return false;
 
     node->first_child = search->used;
