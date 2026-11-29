@@ -12,6 +12,9 @@
 
 #include <string.h>
 
+/** @brief A sweeping playout tries a random piece in one move of this many. */
+#define SWEEP_ODDS 5
+
 /* Fails to compile if HR_NO_CELL could collide with a cell or leave a set. */
 typedef char hr_no_cell_is_valid[(HR_MAX_CELLS <= HR_NO_CELL &&
                                   HR_NO_CELL < 64 * HR_SET_WORDS) ? 1 : -1];
@@ -299,6 +302,74 @@ static inline hr_action sample(const hr_board *board, const hr_pos *pos,
     return hr_action_sweep(cell, (hr_dir)(k % HR_DIR_COUNT));
 }
 
+/**
+ * @brief Gets the longest sweep of a piece, at random among equally long ones.
+ *
+ * @param      board  The board.
+ * @param      pos    The position.
+ * @param      cell   Cell of the piece.
+ * @param      rng    Random generator.
+ * @param[out] length Receives the number of cells claimed beyond the piece.
+ * @return The sweep. If the piece is blocked on all sides, the direction is the
+ *         first one, which is the one hr_pos_actions() lists.
+ */
+static inline hr_action longest_sweep(const hr_board *board, const hr_pos *pos,
+                                      int cell, hr_rng *rng, int *length)
+{
+    int longest = 0;
+    unsigned ties = 0; /* the directions of that length */
+
+    for (int d = 0; d < HR_DIR_COUNT; d++) {
+        int n = 0;
+        for (int i = board->neighbor[cell][d]; hr_set_has(pos->empty, i);
+             i = board->neighbor[i][d])
+            n++;
+        if (n > longest) {
+            longest = n;
+            ties = 0;
+        }
+        if (n == longest)
+            ties |= 1u << d;
+    }
+
+    *length = longest;
+    if (longest == 0)
+        return hr_action_sweep(cell, (hr_dir)0);
+    unsigned count = popcount64(ties);
+    unsigned k = count > 1 ? hr_rng_below(rng, count) : 0;
+    return hr_action_sweep(cell, (hr_dir)select_bit(ties, k));
+}
+
+/**
+ * @brief Picks a move that favors long sweeps, see hr_pos_sweeping_action().
+ *
+ * @param board The board.
+ * @param pos   A position in progress.
+ * @param rng   Random generator.
+ * @return The move, which is one of the actions of hr_pos_actions().
+ */
+static inline hr_action sample_sweeping(const hr_board *board,
+                                        const hr_pos *pos, hr_rng *rng)
+{
+    int player = pos->turn;
+    unsigned on_board = (unsigned)(pos->pieces - pos->in_hand[player]);
+    int length;
+
+    if (on_board > 0 && hr_rng_below(rng, SWEEP_ODDS) == 0) {
+        int cell = select_cell(pos->piece[player], board->words,
+                               hr_rng_below(rng, on_board));
+        hr_action action = longest_sweep(board, pos, cell, rng, &length);
+        if (length > 0)
+            return action;
+    }
+
+    hr_action action = sample(board, pos, rng);
+    if (hr_action_type(action) == HR_SWEEP)
+        action = longest_sweep(board, pos, hr_action_cell(action), rng,
+                               &length);
+    return action;
+}
+
 /* ======================================================= Board and position */
 
 int hr_board_index(const hr_board *board, hr_coord at)
@@ -522,8 +593,21 @@ bool hr_pos_random_action(const hr_board *board, const hr_pos *pos,
     return true;
 }
 
-hr_player hr_pos_playout(const hr_board *board, hr_pos *pos, hr_rng *rng,
-                         hr_playout_stop stop)
+/**
+ * @brief Plays random moves of one of the two kinds from a position.
+ *
+ * Inlined into its callers, so that the kind is not tested for every move.
+ *
+ * @param board    The board.
+ * @param pos      Starting position; receives the position reached.
+ * @param rng      Random generator.
+ * @param stop     When to stop.
+ * @param sweeping `true` to favor long sweeps.
+ * @return The winner.
+ */
+static inline hr_player run_playout(const hr_board *board, hr_pos *pos,
+                                    hr_rng *rng, hr_playout_stop stop,
+                                    bool sweeping)
 {
     /* The cell count is odd: more than half means score > half. */
     int half = board->cells / 2;
@@ -532,9 +616,33 @@ hr_player hr_pos_playout(const hr_board *board, hr_pos *pos, hr_rng *rng,
         if (stop == HR_PLAY_TO_DECIDED &&
             (pos->score[HR_P0] > half || pos->score[HR_P1] > half))
             break;
-        play(board, pos, sample(board, pos, rng));
+        play(board, pos,
+             sweeping ? sample_sweeping(board, pos, rng)
+                      : sample(board, pos, rng));
     }
     return hr_pos_decided(pos);
+}
+
+hr_player hr_pos_playout(const hr_board *board, hr_pos *pos, hr_rng *rng,
+                         hr_playout_stop stop)
+{
+    return run_playout(board, pos, rng, stop, false);
+}
+
+bool hr_pos_sweeping_action(const hr_board *board, const hr_pos *pos,
+                            hr_rng *rng, hr_action *out)
+{
+    if (hr_pos_is_over(pos))
+        return false;
+
+    *out = sample_sweeping(board, pos, rng);
+    return true;
+}
+
+hr_player hr_pos_sweeping_playout(const hr_board *board, hr_pos *pos,
+                                  hr_rng *rng, hr_playout_stop stop)
+{
+    return run_playout(board, pos, rng, stop, true);
 }
 
 /* ===================================================================== Game */
@@ -823,6 +931,7 @@ const char *hr_status_str(hr_status status)
     case HR_ERR_NO_PIECE_IN_HAND: return "no piece in hand";
     case HR_ERR_NOT_OWN_PIECE:    return "no piece of the mover on that cell";
     case HR_ERR_NO_HISTORY:       return "no move to undo";
+    case HR_ERR_LIMIT:            return "the search reached its limit";
     }
     return "unknown error";
 }

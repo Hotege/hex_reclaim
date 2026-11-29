@@ -1,20 +1,41 @@
 # Results
 
-What the tree search and the random playouts of this library have shown about hex_reclaim so far. The measurements were made on 2026-11-27 and 2026-11-28, with GCC `-O2` on one thread of a 2-core cloud Xeon.
+What the programs of this library have shown about hex_reclaim so far. The measurements were made from 2026-11-27 to 2026-11-29, with GCC `-O2` on a 2-core cloud Xeon, one thread per search or solve.
 
 `n` is the radius of the board and `m` the number of pieces per player. P0 moves first. There are two kinds of results:
 
-- **Proven:** the search established who wins with best play.
+- **Proven:** the exhaustive solver or the tree search established the outcome with best play.
 - **Measured:** how often a side won games played by programs. This does not show who wins with best play.
 
 ## Summary
 
-- P0 wins with best play on radius 1 (`m` = 1 to 7) and on radius 2 with `m` = 1 and `m` = 2.
-- From the empty board, the search has proven nothing for radius 2 with 3 or more pieces, nor for any larger board.
+- Radius 1 and 2 are solved for every `m`: from the empty board P0 wins with best play, by exactly one cell.
+- On radius 2 with `m` of 2 or more, P0 wins after every first move. With `m` = 1, P0 must not start in the center or in a corner.
+- Nothing is proven from the empty board of any larger board.
 - P0 won more than half of the games in every setting measured, but how often depends strongly on how well the sides play.
-- The results do not show which `n` and `m` to choose, or what compensation P1 should get.
+- At equal time, a search with sweeping playouts beats one with uniformly random playouts on radius 4 and more: in about 9 games of 10 or better from radius 5 on.
+- The results do not show which `n` and `m` to choose, or what compensation P1 should get on the larger boards.
 
-## Proven results
+## Solved boards
+
+`hexreclaim_solve.h` searches the whole game; `examples/solve.c` prints these results. Every first move is a placement, and the four listed for radius 2 stand for all 19 cells by symmetry.
+
+| Board | First move of P0 | Winner with best play, and margin in cells |
+|---|---|---|
+| n=1, every m | either: center or edge | P0 by 1 |
+| n=2, m=1 | center (0, 0) | P1 by 1 |
+| n=2, m=1 | next to the center (1, 0) | P0 by 1 |
+| n=2, m=1 | corner (2, 0) | P1 by 1 |
+| n=2, m=1 | middle of an edge (1, 1) | P0 by 1 |
+| n=2, m=2 and more | any | P0 by 1 |
+
+- **Every `m` is covered.** A player can never have more than 5 pieces on the board of radius 1, or more than 13 on that of radius 2, because the other player must keep filling cells to make moves. Larger `m` therefore give the same game. Solved: `m` = 1 to 5 and 7 on radius 1; `m` = 1 to 13, 19 and 255 on radius 2.
+- **Effort.** With a table of 2^24 entries, the empty board and each first move took at most 1.5 s each.
+- **Checks.** `tests/test_solve.c` compares the solver with a plain search of every line on 7989 positions of radius 1 and 960 endgames of radius 2, and with proofs of the tree search; they all agree. The results also agree with a separate exhaustive search, which is not part of this repository.
+
+## Proofs by the tree search
+
+The tree search found these before the solver existed, with uniformly random playouts (`playout` set to `hr_pos_playout`). All agree with the table above.
 
 | Board | Position searched | Winner with best play |
 |---|---|---|
@@ -24,7 +45,7 @@ What the tree search and the random playouts of this library have shown about he
 | n=2, m=1 | after P0 places next to the center or in the middle of an edge | P0 |
 | n=2, m=2 | empty board | P0; placing at (1, 0), next to the center, wins |
 
-All of these agree with a separate exhaustive search, which is not part of this repository. In addition, `tests/test_mcts.c` compares proofs with its own exhaustive solver on 2107 positions of radius 1 and 300 endgames of radius 2, and they all agree.
+`tests/test_mcts.c` compares proofs with its own exhaustive solver on 2107 positions of radius 1 and 300 endgames of radius 2, and they all agree.
 
 ### Effort on radius 2
 
@@ -37,17 +58,76 @@ All of these agree with a separate exhaustive search, which is not part of this 
 | m=1, after edge middle | 3.68 million, 3 s | 1.50 million, 2 s |
 | m=2, empty board | not proven: node array full after 118 million, 239 s | 35.6 million (67.4 million nodes), 86 s |
 
+### Effort with sweeping playouts
+
+With sweeping playouts, which are the default now, the same proofs took fewer iterations. One seed each:
+
+| Position | Uniform, with table | Sweeping, with table | Uniform, without | Sweeping, without |
+|---|---|---|---|---|
+| m=1, empty board | 1.49 million | 1.29 million | 3.80 million | 3.07 million |
+| m=1, after center | 0.17 million | 0.11 million | 0.27 million | 0.22 million |
+| m=1, after next to center | 3.34 million | 2.46 million | 9.44 million | 6.79 million |
+| m=1, after corner | 0.09 million | 0.06 million | 0.20 million | 0.15 million |
+| m=1, after edge middle | 1.50 million | 1.35 million | 3.68 million | 2.97 million |
+| m=2, empty board | 35.6 million, 86 s | 13.2 million, 28 s | – | – |
+
 ### Attempts without a proof
 
-All from the empty board of radius 2:
+All with uniform playouts and from the empty board of radius 2, which the solver settles in about a second:
 
 - `m` = 3 with a table: node array of 2^28 nodes full after 131 million iterations (394 s).
 - `m` = 3 and `m` = 4 without a table: not proven in 110 s with up to 2^27 nodes.
-- `m` = 4 with a table, and `m` of 5 or more, were not tried.
+- `m` = 4 with a table, and `m` of 5 or more, were not tried, nor was any of these with sweeping playouts.
+
+## Playouts
+
+The search judges a position by playing it out. Uniformly random playouts (`hr_pos_playout`) make every legal move equally likely. Sweeping playouts (`hr_pos_sweeping_playout`) direct every sweep along the longest line of its piece, and in 1 move of 5 sweep a random piece at once if that claims anything.
+
+### Sweeping against uniform at equal time
+
+Share of the games won by the search with sweeping playouts, with 95% intervals. Both searches had the same CPU time for each move.
+
+| Board | 5 ms per move | 25 ms per move | Games per entry |
+|---|---|---|---|
+| n=2, m=3 | 49 ± 8% | 51 ± 8% | 160 |
+| n=3, m=3 | 54 ± 8% | 55 ± 8% | 160 |
+| n=3, m=6 | 55 ± 8% | 54 ± 8% | 160 |
+| n=4, m=6 | 78 ± 6% | 62 ± 8% | 160 |
+| n=5, m=12 | 94 ± 4% | 89 ± 5% | 160 |
+| n=6, m=20 | 95 ± 4% | 97 ± 3% | 100 |
+| n=8, m=20 | 100% | 100% | 60 |
+
+- **From radius 4 on, sweeping playouts win clearly**, and almost always on large boards.
+- **On radius 2 and 3 no difference shows** beyond chance. On n=2, m=3 these games cannot show one: P0 won 316 of the 320, whichever side it used.
+- **The gain does not come from speed.** Alone, sweeping playouts run at 86 to 89% of the speed of uniform ones up to radius 4, at about the same speed on radius 5 and 6, and 14% faster on radius 8, where they end sooner.
+- Per move, 5 ms gave about 2,000 to 5,900 iterations and 25 ms about 10,000 to 24,000, fewer on larger boards. Longer times were not tested.
+
+### Other rules tried
+
+These were compared in shorter series at 5 ms per move on radius 3 to 6, with 100 to 300 games per setting, which only shows large effects.
+
+- Taking the longest sweep of all pieces, with some chance, whenever it claims 2 cells or more, won about 84% against uniform playouts on radius 5. Looking at one random piece only was cheaper and stronger.
+- Directing every sweep along the longest line, with nothing else changed, was stronger again. Adding the random piece in 1 move of 5 was the strongest rule tried: it won 55 to 61% against the former on radius 4 to 6.
+- Against uniform playouts, taking the larger of two random moves and learning move averages during the search (MAST) gained little or nothing. Placing less often, and avoiding sweeps that claim nothing, helped somewhat on radius 5 (61% and 65%).
+- Weaker than uniform playouts were choosing between placements by the open lines around them, either way (28 to 44%), and winning at once when possible, which costs time (36 to 50%).
+- With sweeps along the longest line, an exploration constant of 0.6 was weaker than the default 0.35, and 0.2 about as good.
+
+## Parallel search
+
+Two searches side by side (`hr_parallel_run`, 2 threads on 2 cores) played one search, both with 10 ms of wall-clock time for each move. Openings and sides as in the playout matches.
+
+| Board | Games | Won by the two searches, with 95% interval | Iterations per move: two together, one |
+|---|---|---|---|
+| n=3, m=6 | 160 | 51 ± 8% | 16,900, 10,100 |
+| n=4, m=6 | 160 | 54 ± 8% | 14,100, 8,400 |
+| n=5, m=12 | 120 | 58 ± 9% | 11,700, 6,600 |
+| n=6, m=20 | 100 | 61 ± 10% | 10,000, 5,600 |
+
+Together this is 298 of 540 games, or 55 ± 4%: a modest gain, less clear on small boards. The two searches ran in batches of 512 iterations each, starting new threads for every batch, so that they reached 1.7 to 1.8 times the iterations of the single search rather than twice as many. More than 2 threads were not measured.
 
 ## Win rate of the first player
 
-Share of the games won by P0, with 95% intervals.
+Share of the games won by P0, with 95% intervals, with uniformly random playouts in every search.
 
 | Board | Uniformly random moves | Search, 2,000 iterations per move | Search, 20,000, run A | Search, 20,000, run B |
 |---|---|---|---|---|
@@ -60,17 +140,17 @@ Share of the games won by P0, with 95% intervals.
 A dash means that no figure was recorded. In run A both sides used the same search. In run B and in the games with 2,000 iterations, one side used a transposition table and the other did not; no difference in strength between the two was found (see below).
 
 - **P0 is ahead in every setting.**
-- **The rate depends on playing strength.** According to the exhaustive search, P0 wins n=2, m=3 with best play, yet random moves and 2,000 iterations give only about 60%. The rates for radius 3 and 4 therefore do not tell how large the advantage of P0 is with best play, and they may change with larger budgets.
+- **The rate depends on playing strength.** P0 wins n=2, m=3 with best play, yet random moves and 2,000 iterations give only about 60%. The rates for radius 3 and 4 therefore do not tell how large the advantage of P0 is with best play, and they may change with larger budgets.
 - **No clear effect of `m`.** On radius 3 the differences between `m` = 3 and `m` = 6 are small and do not point the same way in all runs.
 
 ## Open questions
 
 - **Choice of `n` and `m`.** No conclusion yet.
-- **Compensation for P1.** No data: the search only learns who wins, not by how many cells. The exhaustive search reports that on radius 2 with `m` of 2 or more, P0 wins after every first move, by exactly one cell with best play. There, a compensation of one cell would make the game a draw and two cells would make P1 win. These computations say nothing about this for larger boards.
+- **Compensation for P1.** On radius 2 with `m` of 2 or more, P0 wins after every first move by exactly one cell: a compensation of one cell would make the game a draw, and two cells would make P1 win. For larger boards there is no data, as the tree search only learns who wins, not by how many cells.
 
 ## Strength of the search
 
-Flat Monte Carlo, used for comparison, divides the same number of random playouts evenly among the moves of the current position and picks the move with the highest win rate. The table gives the win rate of the side named first.
+All searches here used uniformly random playouts. Flat Monte Carlo, used for comparison, divides the same number of random playouts evenly among the moves of the current position and picks the move with the highest win rate. The table gives the win rate of the side named first.
 
 | Match | Games | n=2, m=3 | n=3, m=6 | n=4, m=6 |
 |---|---|---|---|---|
@@ -85,8 +165,9 @@ Flat Monte Carlo, used for comparison, divides the same number of random playout
 
 ## Method
 
-- **Matches.** The sides take turns moving first. Every move starts a new search from the current position, with an array of 2^22 nodes and, for a side using a table, 2^20 entries. The move played is the one `hr_mcts_best` returns. A game ends once a side has locked in more than half of the cells. The exploration constant is 0.35 unless stated otherwise.
+- **Playout and parallel matches.** Each opening of two random moves was played twice with the sides swapped. Each move started a new search without a table, with an array of 2^22 nodes, which ran in batches of 32 iterations until its time was used up. A game ended once a side had locked in more than half of the cells.
+- **Other matches.** The sides take turns moving first. Every move starts a new search from the current position, with an array of 2^22 nodes and, for a side using a table, 2^20 entries. The move played is the one `hr_mcts_best` returns. A game ends once a side has locked in more than half of the cells. The exploration constant is 0.35 unless stated otherwise.
 - **Intervals** are binomial, treating the games as independent.
-- **Proofs on radius 2.** Node arrays of 2^27 nodes for `m` = 1 and 2^28 for the two `m` = 2 runs; tables of 2^25 entries; seed 99 for `m` = 1 and 12345 otherwise. With the same sizes and seed, the iteration counts repeat exactly.
-- **Repeated.** All the successful proofs reported above, and the 20 million random games, were run again on 2026-11-28 with the current source.
+- **Proofs on radius 2.** Node arrays of 2^27 nodes for `m` = 1 and 2^28 for the two `m` = 2 runs; tables of 2^25 entries; seed 99 for `m` = 1 and 12345 otherwise. With the same seed and playouts, and arrays that do not fill up, the iteration counts repeat exactly. The proofs with sweeping playouts used arrays of 2^26 and 2^27 nodes.
+- **Repeated.** All the successful proofs with uniform playouts reported above, and the 20 million random games, were run again on 2026-11-28 with the source of that day. The proofs with `m` = 1 and the one with `m` = 2 and a table gave the same iteration counts again on 2026-11-29.
 - The programs that played the matches and timed the proofs are not part of this repository.

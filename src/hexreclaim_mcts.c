@@ -11,6 +11,15 @@
  * common block of children, which turns the tree into a directed acyclic graph.
  * There can be no cycles, because every move advances at least one cell from
  * empty to piece or from piece to claimed, and no cell ever goes back.
+ *
+ * hr_mcts_advance() keeps the blocks reachable from the new root and slides
+ * them together at the front of the node array, in their old order. Because
+ * blocks can be shared, many nodes may point to one block. To update them
+ * without further memory, the pointers to a block are chained into its first
+ * node (Jonkers' threading compaction): the visit count of that node holds the
+ * index of one referring node, whose child index holds the next one, and so on;
+ * the last one holds the displaced visit count. Following the chain once the
+ * new place of the block is known updates every pointer.
  */
 #include "hexreclaim_mcts.h"
 
@@ -19,6 +28,17 @@
 
 /** @brief Number of table slots examined for one position. */
 #define TABLE_PROBES 8
+
+/**
+ * @name Flags of hr_mcts_node::mark, used while the tree is compacted
+ * @{
+ */
+#define MARK_LIVE 1u  /**< The node is kept. */
+#define MARK_FIRST 2u /**< The node is the first of a block that is kept. */
+#define MARK_CHAIN 4u /**< Its visit count starts a chain of referring nodes. */
+#define MARK_LAST 8u  /**< Its child index ends a chain: it holds the visit
+                           count that the chain displaced. */
+/** @} */
 
 /* Fails to compile if the bit fields of a node became too narrow. */
 typedef char hr_mcts_fields_fit[(HR_ACTION_LIMIT <= 2048 &&
@@ -125,9 +145,11 @@ static void record(const hr_mcts *search, const hr_mcts_node *node,
  * @param search The search.
  * @param node   A node without children.
  * @param pos    The position of the node.
+ * @param rng    Generator that orders the children.
  * @return `true` if the node was expanded.
  */
-static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
+static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos,
+                   hr_rng *rng)
 {
     hr_action actions[HR_MAX_MOVES];
     size_t count =
@@ -140,7 +162,7 @@ static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
     node->children = (unsigned)count;
     /* Take the actions in random order. */
     for (size_t left = count; left > 0; left--) {
-        size_t i = hr_rng_below(&search->rng, (uint32_t)left);
+        size_t i = hr_rng_below(rng, (uint32_t)left);
         hr_mcts_node *child = &search->nodes[search->used++];
 
         child->visits = 0;
@@ -149,6 +171,7 @@ static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
         child->action = actions[i];
         child->children = 0;
         child->proven = 0;
+        child->mark = 0;
         actions[i] = actions[left - 1];
     }
     record(search, node, pos);
@@ -233,8 +256,9 @@ static void prove_from_child(const hr_mcts *search, hr_mcts_node *node,
  * @brief Runs one iteration: selection, expansion, playout, backpropagation.
  *
  * @param search A search whose root is not proven.
+ * @param rng    Generator for expansion and playout.
  */
-static void iterate(hr_mcts *search)
+static void iterate(hr_mcts *search, hr_rng *rng)
 {
     uint32_t path[HR_MAX_PLIES + 1];
     int depth = 0;
@@ -256,7 +280,7 @@ static void iterate(hr_mcts *search)
 
     /* A leaf is expanded when it is reached for the second time. */
     if (node->proven == 0 && node->children == 0 && node->visits > 0 &&
-        expand(search, node, &pos)) {
+        expand(search, node, &pos, rng)) {
         node = select_child(search, node, pos.turn);
         hr_pos_apply(&search->board, &pos, (hr_action)node->action);
         path[++depth] = (uint32_t)(node - search->nodes);
@@ -269,8 +293,8 @@ static void iterate(hr_mcts *search)
     }
     int winner = node->proven != 0
                      ? (int)proven_winner(node->proven)
-                     : (int)hr_pos_playout(&search->board, &pos, &search->rng,
-                                           HR_PLAY_TO_DECIDED);
+                     : (int)search->playout(&search->board, &pos, rng,
+                                            HR_PLAY_TO_DECIDED);
 
     for (int d = depth; d >= 0; d--) {
         hr_mcts_node *n = &search->nodes[path[d]];
@@ -309,6 +333,7 @@ hr_status hr_mcts_init(hr_mcts *search, const hr_board *board,
     search->table_size = 0;
     hr_rng_seed(&search->rng, seed);
     search->exploration = HR_MCTS_EXPLORATION;
+    search->playout = hr_pos_sweeping_playout;
 
     nodes[0].visits = 0;
     nodes[0].wins = 0;
@@ -316,8 +341,9 @@ hr_status hr_mcts_init(hr_mcts *search, const hr_board *board,
     nodes[0].action = 0;
     nodes[0].children = 0;
     nodes[0].proven = 0;
+    nodes[0].mark = 0;
     /* Cannot fail: the capacity was checked above. */
-    expand(search, &nodes[0], &search->root);
+    expand(search, &nodes[0], &search->root, &search->rng);
 
     hr_player decided = hr_pos_decided(&search->root);
     if (decided != HR_NOBODY)
@@ -339,16 +365,256 @@ hr_status hr_mcts_set_table(hr_mcts *search, hr_mcts_entry *table,
     return HR_OK;
 }
 
+/** @brief A block on the path of mark_live(). */
+typedef struct {
+    uint32_t next; /**< Index of the next node of the block to look at. */
+    uint32_t end;  /**< Index behind the block. */
+} block_cursor;
+
+/**
+ * @brief Marks the root and every block that can be reached from it.
+ *
+ * @param search The search.
+ */
+static void mark_live(hr_mcts *search)
+{
+    hr_mcts_node *nodes = search->nodes;
+    block_cursor stack[HR_MAX_PLIES + 1];
+    int depth = 1;
+
+    nodes[0].mark = MARK_LIVE | MARK_FIRST;
+    stack[0].next = 0;
+    stack[0].end = 1;
+    while (depth > 0) {
+        block_cursor *top = &stack[depth - 1];
+        if (top->next == top->end) {
+            depth--;
+            continue;
+        }
+        hr_mcts_node *node = &nodes[top->next++];
+        if (node->children == 0 ||
+            (nodes[node->first_child].mark & MARK_FIRST) != 0)
+            continue;
+        /*
+         * A path cannot be longer than a game, unless two positions have the
+         * same hash. Then the tree is cut here.
+         */
+        if (depth > HR_MAX_PLIES) {
+            node->children = 0;
+            continue;
+        }
+        uint32_t first = node->first_child, end = first + node->children;
+        for (uint32_t i = first; i < end; i++)
+            nodes[i].mark |= MARK_LIVE;
+        nodes[first].mark |= MARK_FIRST;
+        stack[depth].next = first;
+        stack[depth].end = end;
+        depth++;
+    }
+}
+
+/**
+ * @brief Adds a node to the chain of the block it refers to.
+ *
+ * @param nodes The node array.
+ * @param index A node with children.
+ */
+static void thread_reference(hr_mcts_node *nodes, uint32_t index)
+{
+    hr_mcts_node *node = &nodes[index];
+    hr_mcts_node *head = &nodes[node->first_child];
+
+    if ((head->mark & MARK_CHAIN) == 0) {
+        head->mark |= MARK_CHAIN;
+        node->mark |= MARK_LAST;
+    }
+    node->first_child = head->visits;
+    head->visits = index;
+}
+
+/**
+ * @brief Points all nodes in the chain of a block to its new place.
+ *
+ * @param nodes The node array.
+ * @param index First node of a block.
+ * @param place New index of the block.
+ */
+static void unthread_block(hr_mcts_node *nodes, uint32_t index, uint32_t place)
+{
+    hr_mcts_node *head = &nodes[index];
+
+    if ((head->mark & MARK_CHAIN) == 0)
+        return;
+    head->mark &= ~MARK_CHAIN;
+    for (uint32_t i = head->visits;;) {
+        hr_mcts_node *node = &nodes[i];
+        uint32_t link = node->first_child;
+        node->first_child = place;
+        if ((node->mark & MARK_LAST) != 0) {
+            node->mark &= ~MARK_LAST;
+            head->visits = link;
+            return;
+        }
+        i = link;
+    }
+}
+
+/**
+ * @brief Moves everything reachable from the root to the front of the array.
+ *
+ * @param search The search.
+ */
+static void compact(hr_mcts *search)
+{
+    hr_mcts_node *nodes = search->nodes;
+    uint32_t place = 0;
+
+    mark_live(search);
+
+    /* Updates the pointers to later blocks and chains those to earlier ones. */
+    for (uint32_t i = 0; i < search->used; i++) {
+        if ((nodes[i].mark & MARK_LIVE) == 0)
+            continue;
+        if ((nodes[i].mark & MARK_FIRST) != 0)
+            unthread_block(nodes, i, place);
+        if (nodes[i].children != 0)
+            thread_reference(nodes, i);
+        place++;
+    }
+
+    /* Updates the pointers to earlier blocks and moves the nodes. */
+    place = 0;
+    for (uint32_t i = 0; i < search->used; i++) {
+        if ((nodes[i].mark & MARK_LIVE) == 0)
+            continue;
+        if ((nodes[i].mark & MARK_FIRST) != 0)
+            unthread_block(nodes, i, place);
+        nodes[place] = nodes[i];
+        nodes[place].mark = 0;
+        place++;
+    }
+    search->used = place;
+}
+
+/**
+ * @brief Enters the expanded positions below a node into the table again.
+ *
+ * Marks the blocks it has seen. Every step down is a move of the game, which
+ * bounds the depth.
+ *
+ * @param search The search, with a table.
+ * @param node   A node.
+ * @param pos    The position of the node.
+ */
+static void relearn(hr_mcts *search, const hr_mcts_node *node,
+                    const hr_pos *pos)
+{
+    if (node->children == 0)
+        return;
+
+    hr_mcts_node *child = &search->nodes[node->first_child];
+    if ((child->mark & MARK_FIRST) != 0)
+        return;
+    child->mark |= MARK_FIRST;
+    record(search, node, pos);
+
+    for (unsigned i = 0; i < node->children; i++) {
+        if (child[i].children == 0)
+            continue;
+        hr_pos next = *pos;
+        if (hr_pos_apply(&search->board, &next, (hr_action)child[i].action) ==
+            HR_OK)
+            relearn(search, &child[i], &next);
+    }
+}
+
+/**
+ * @brief Proves the root, if what is known about it and its moves suffices.
+ *
+ * @param search A search with an expanded root.
+ */
+static void settle_root(hr_mcts *search)
+{
+    hr_mcts_node *root = &search->nodes[0];
+    hr_player decided = hr_pos_decided(&search->root);
+
+    if (decided != HR_NOBODY) {
+        root->proven = proof_of(decided);
+        return;
+    }
+    for (unsigned i = 0; i < root->children && root->proven == 0; i++) {
+        unsigned proof = search->nodes[root->first_child + i].proven;
+        if (proof != 0)
+            prove_from_child(search, root, search->root.turn, proof);
+    }
+}
+
+hr_status hr_mcts_advance(hr_mcts *search, hr_action action)
+{
+    if (search == NULL)
+        return HR_ERR_ARG;
+
+    hr_pos next = search->root;
+    hr_status status = hr_pos_apply(&search->board, &next, action);
+    if (status != HR_OK)
+        return status;
+    if (hr_pos_is_over(&next))
+        return HR_ERR_GAME_OVER;
+
+    /*
+     * Find the child that leads to the new position; its action may be another
+     * of the blocked directions of a piece. The root has all of them.
+     */
+    const hr_mcts_node *root = &search->nodes[0];
+    hr_mcts_node kept = {0, 0, 0, 0, 0, 0, 0}; /* a node not yet visited */
+    for (unsigned i = 0; i < root->children; i++) {
+        const hr_mcts_node *child = &search->nodes[root->first_child + i];
+        hr_pos reached = search->root;
+        if (hr_pos_apply(&search->board, &reached, (hr_action)child->action) ==
+                HR_OK &&
+            memcmp(&reached, &next, sizeof next) == 0) {
+            kept = *child;
+            break;
+        }
+    }
+    if (kept.children == 0 && !share(search, &kept, &next) &&
+        hr_pos_actions(&search->board, &next, NULL, 0) >= search->capacity)
+        return HR_ERR_ARG;
+
+    search->root = next;
+    search->nodes[0] = kept;
+    search->nodes[0].action = 0;
+    compact(search);
+
+    if (search->table_size != 0) {
+        memset(search->table, 0, search->table_size * sizeof *search->table);
+        relearn(search, &search->nodes[0], &search->root);
+        for (uint32_t i = 0; i < search->used; i++)
+            search->nodes[i].mark = 0;
+    }
+    /* Cannot fail: the room was checked above. */
+    if (search->nodes[0].children == 0)
+        expand(search, &search->nodes[0], &search->root, &search->rng);
+    settle_root(search);
+    return HR_OK;
+}
+
 uint32_t hr_mcts_run(hr_mcts *search, uint32_t iterations)
 {
     const hr_mcts_node *root = &search->nodes[0];
     uint32_t done = 0;
+    /*
+     * The generator works on a copy, so that searches next to each other in
+     * memory do not slow each other down by writing to a shared cache line.
+     */
+    hr_rng rng = search->rng;
 
     while (done < iterations && root->proven == 0 &&
            root->visits < UINT32_MAX) {
-        iterate(search);
+        iterate(search, &rng);
         done++;
     }
+    search->rng = rng;
     return done;
 }
 

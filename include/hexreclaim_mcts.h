@@ -2,11 +2,12 @@
  * @file hexreclaim_mcts.h
  * @brief Monte Carlo tree search for hex_reclaim.
  *
- * UCT search with uniformly random playouts. A position whose winner is certain
- * is marked as proven, and proofs are propagated towards the root
- * (MCTS-Solver): a position is won if one move is proven to win, and lost if
- * all moves are proven to lose. Given enough iterations and nodes, small boards
- * and endgames are therefore solved exactly.
+ * UCT search. Positions are judged by random playouts that favor long sweeps,
+ * see hr_pos_sweeping_playout(), or by playouts of the caller's choice. A
+ * position whose winner is certain is marked as proven, and proofs are
+ * propagated towards the root (MCTS-Solver): a position is won if one move is
+ * proven to win, and lost if all moves are proven to lose. Given enough
+ * iterations and nodes, small boards and endgames are therefore solved exactly.
  *
  * Like the rest of the library this module performs no dynamic memory
  * allocation, has no mutable global state and does no I/O: the caller provides
@@ -15,17 +16,11 @@
  *
  * A search is an ::hr_mcts object plus an array of ::hr_mcts_node and,
  * optionally, a transposition table, see hr_mcts_set_table(). Searches are
- * independent of each other, so every thread can run its own with its own seed,
- * and the visit counts of the root moves can then be added up.
+ * independent of each other, so every thread can run its own with its own seed;
+ * hexreclaim_parallel.h does that and adds up what they find.
  *
- * To search again after a move, initialize a new search from the new position.
- *
- * @todo Multithreading: the library starts no threads. Parallel playouts and
- * root parallelization of the search are still to be implemented.
- *
- * @todo Reuse the part of the tree below the new position after a move.
- *
- * @todo Try playout policies stronger than uniformly random moves.
+ * After a move, hr_mcts_advance() turns a search into a search of the new
+ * position and keeps what it already knows about it.
  */
 #ifndef HEXRECLAIM_MCTS_H
 #define HEXRECLAIM_MCTS_H
@@ -60,6 +55,7 @@ typedef struct {
     unsigned action : 11;   /**< Action leading to the node. */
     unsigned children : 11; /**< Number of children; 0 if not expanded. */
     unsigned proven : 2;    /**< 0, or 1 + the player proven to win. */
+    unsigned mark : 4;      /**< Used by hr_mcts_advance(); else 0. */
 } hr_mcts_node;
 
 /**
@@ -77,8 +73,8 @@ typedef struct {
 /**
  * @brief State of one search.
  *
- * Initialize it with hr_mcts_init(). Apart from @ref exploration, the fields
- * are for internal use only.
+ * Initialize it with hr_mcts_init(). Apart from @ref exploration and
+ * @ref playout, the fields are for internal use only.
  */
 typedef struct {
     hr_board board;      /**< Copy of the board. */
@@ -94,6 +90,15 @@ typedef struct {
      * spread the iterations over more moves. May be changed between runs.
      */
     double exploration;
+    /**
+     * Plays out the games by which positions are judged. hr_mcts_init() sets
+     * hr_pos_sweeping_playout(); it may be changed between runs, to
+     * hr_pos_playout() or to a function of your own. The search calls it with
+     * ::HR_PLAY_TO_DECIDED on a copy of a position whose winner is open, with
+     * its own generator, and needs ::HR_P0 or ::HR_P1 back. Searches that run
+     * in different threads call it from those threads.
+     */
+    hr_playout_fn playout;
 } hr_mcts;
 
 /** @brief What a search knows about one move of the root position. */
@@ -109,8 +114,8 @@ typedef struct {
  *
  * The board and the position are copied; the node array is used by reference
  * and must stay valid as long as the search is. Searching the same position
- * with the same seed, capacity, exploration constant and number of iterations
- * gives the same result.
+ * with the same seed, capacity, exploration constant, playout function and
+ * number of iterations gives the same result.
  *
  * Expanding a node adds one node for each distinct action of its position, so
  * on average the tree grows by a few to some tens of nodes per iteration. When
@@ -166,6 +171,36 @@ hr_status hr_mcts_set_table(hr_mcts *search, hr_mcts_entry *table,
                             size_t capacity);
 
 /**
+ * @brief Makes a move in the searched position and keeps what is known of it.
+ *
+ * The position after the move becomes the position searched. The part of the
+ * tree below it, with its statistics and proofs, is moved to the front of the
+ * node array; the rest is discarded, which frees its nodes for further growth.
+ * Call this for every move of a game, those of the opponent too, instead of
+ * initializing a new search.
+ *
+ * The new position keeps the iterations that passed through it, so
+ * hr_mcts_iterations() does not start from 0 again; there are none if no
+ * iteration reached it. Its winner may already be proven.
+ *
+ * The call takes time in proportion to the number of nodes in use and, with a
+ * transposition table, to the size of the table, which is rebuilt. It needs up
+ * to about 100 KB of stack. The exploration constant and the random generator
+ * are not changed.
+ *
+ * @param search The search.
+ * @param action A move of the player to move in the searched position.
+ * @retval HR_OK            Success.
+ * @retval HR_ERR_ARG       @p search is NULL, or the node array is too small
+ *                          for the new position, which ::HR_MCTS_MIN_NODES
+ *                          rules out.
+ * @retval HR_ERR_GAME_OVER The move ends the game.
+ * @return Otherwise the error of hr_pos_apply() for an illegal move. After any
+ *         error the search is unchanged.
+ */
+hr_status hr_mcts_advance(hr_mcts *search, hr_action action);
+
+/**
  * @brief Runs iterations of a search.
  *
  * Stops early once the root is proven, because nothing more can be learned. Can
@@ -205,7 +240,9 @@ hr_mcts_move hr_mcts_best(const hr_mcts *search);
 size_t hr_mcts_moves(const hr_mcts *search, hr_mcts_move *out, size_t cap);
 
 /**
- * @brief Gets the number of iterations run so far.
+ * @brief Gets the number of iterations that went through the searched position.
+ *
+ * Without hr_mcts_advance() these are the iterations run so far.
  *
  * @param search The search.
  * @return The number of iterations.

@@ -174,7 +174,8 @@ typedef enum {
     HR_ERR_NOT_EMPTY,        /**< The target of a placement is not empty. */
     HR_ERR_NO_PIECE_IN_HAND, /**< The mover has no piece in hand. */
     HR_ERR_NOT_OWN_PIECE,    /**< No piece of the mover at the sweep origin. */
-    HR_ERR_NO_HISTORY        /**< There is no move to undo. */
+    HR_ERR_NO_HISTORY,       /**< There is no move to undo. */
+    HR_ERR_LIMIT             /**< A search stopped at its limit. */
 } hr_status;
 
 /** @} */
@@ -609,6 +610,15 @@ typedef enum {
 } hr_playout_stop;
 
 /**
+ * @brief A function that plays out a game, such as hr_pos_playout().
+ *
+ * It advances @p pos by moves of its choice as far as @p stop asks, drawing any
+ * randomness from @p rng, and returns the winner.
+ */
+typedef hr_player (*hr_playout_fn)(const hr_board *board, hr_pos *pos,
+                                   hr_rng *rng, hr_playout_stop stop);
+
+/**
  * @brief Enumerates the distinct actions of the player to move.
  *
  * Every action listed leads to a different position. Sweeps of one piece in
@@ -659,6 +669,45 @@ bool hr_pos_random_action(const hr_board *board, const hr_pos *pos,
  */
 hr_player hr_pos_playout(const hr_board *board, hr_pos *pos, hr_rng *rng,
                          hr_playout_stop stop);
+
+/**
+ * @brief Picks a random move, favoring long sweeps.
+ *
+ * Games played with these moves make a better judge of a position than
+ * uniformly random ones. A move is chosen like this:
+ * -# With a chance of 1 in 5, if the player to move has pieces on the board,
+ *    one of them is picked at random. If it can claim a cell beyond its own,
+ *    its longest sweep is the move.
+ * -# Otherwise a move is picked as by hr_pos_random_action(). If it is a sweep,
+ *    the longest sweep of that piece is taken instead.
+ *
+ * Of several longest sweeps of a piece each is equally likely. The result is
+ * always one of the actions of hr_pos_actions().
+ *
+ * @param[in]     board The board.
+ * @param[in]     pos   The position.
+ * @param[in,out] rng   Random generator.
+ * @param[out]    out   Receives the action.
+ * @return `false` if the game is over, in which case neither @p rng nor @p out
+ *         is changed.
+ */
+bool hr_pos_sweeping_action(const hr_board *board, const hr_pos *pos,
+                            hr_rng *rng, hr_action *out);
+
+/**
+ * @brief Plays moves of hr_pos_sweeping_action() from a position.
+ *
+ * The tree search uses these playouts unless told otherwise. Apart from the
+ * choice of moves, it works like hr_pos_playout().
+ *
+ * @param[in]     board The board.
+ * @param[in,out] pos   Starting position; receives the position reached.
+ * @param[in,out] rng   Random generator.
+ * @param[in]     stop  When to stop.
+ * @return The winner.
+ */
+hr_player hr_pos_sweeping_playout(const hr_board *board, hr_pos *pos,
+                                  hr_rng *rng, hr_playout_stop stop);
 
 /** @} */
 

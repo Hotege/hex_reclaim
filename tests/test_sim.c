@@ -511,6 +511,94 @@ static void check_distribution(const hr_board *b, const hr_pos *p,
     CHECK(listed == samples); /* nothing outside the list */
 }
 
+/**
+ * @brief Checks the distribution of the sweeping actions of one position.
+ *
+ * The probability of every action is worked out here from the description of
+ * hr_pos_sweeping_action(). Actions of probability 0 must not occur, and the
+ * frequency of every other one must lie within five standard deviations of the
+ * expected one. The seed is fixed.
+ *
+ * @param b The board.
+ * @param p A position in progress.
+ * @param rng Random generator.
+ */
+static void check_sweeping_distribution(const hr_board *b, const hr_pos *p,
+                                        hr_rng *rng)
+{
+    static double prob[HR_ACTION_LIMIT];
+    static long hits[HR_ACTION_LIMIT];
+    static hr_action actions[HR_MAX_MOVES];
+    int player = p->turn;
+    int pieces = p->pieces - p->in_hand[player];
+    int places = p->in_hand[player] > 0 ? p->empty_count : 0;
+    int moves = places + 6 * pieces;
+    int mobile = 0; /* pieces that can claim a cell beyond their own */
+
+    for (int c = 0; c < b->cells; c++) {
+        if (!hr_set_has(p->piece[player], c))
+            continue;
+        for (int d = 0; d < HR_DIR_COUNT; d++)
+            if (hr_pos_ray_length(b, p, c, (hr_dir)d) > 0) {
+                mobile++;
+                break;
+            }
+    }
+    /* The chance that no random piece is tried, or that it cannot move. */
+    double rest = pieces > 0 ? 1.0 - 0.2 * mobile / pieces : 1.0;
+
+    memset(prob, 0, sizeof prob);
+    for (int c = 0; c < b->cells; c++) {
+        if (hr_set_has(p->empty, c) && places > 0)
+            prob[hr_action_place(c)] = rest / moves;
+        if (!hr_set_has(p->piece[player], c))
+            continue;
+        int longest = 0, ties = 0;
+        for (int d = 0; d < HR_DIR_COUNT; d++) {
+            int n = hr_pos_ray_length(b, p, c, (hr_dir)d);
+            if (n > longest) {
+                longest = n;
+                ties = 0;
+            }
+            ties += n == longest;
+        }
+        if (longest == 0) { /* listed once, in the first direction */
+            prob[hr_action_sweep(c, HR_E)] = rest * 6 / moves;
+            continue;
+        }
+        for (int d = 0; d < HR_DIR_COUNT; d++)
+            if (hr_pos_ray_length(b, p, c, (hr_dir)d) == longest)
+                prob[hr_action_sweep(c, (hr_dir)d)] =
+                    (0.2 / pieces + rest * 6 / moves) / ties;
+    }
+
+    size_t count = hr_pos_actions(b, p, actions, HR_MAX_MOVES);
+    double total = 0;
+    for (size_t i = 0; i < count; i++)
+        total += prob[actions[i]];
+    CHECK(total > 0.999999 && total < 1.000001);
+
+    long samples = 2000L * moves;
+    memset(hits, 0, sizeof hits);
+    for (long i = 0; i < samples; i++) {
+        hr_action a;
+        CHECK(hr_pos_sweeping_action(b, p, rng, &a));
+        CHECK(a < HR_ACTION_LIMIT && prob[a] > 0);
+        hits[a]++;
+    }
+
+    long listed = 0;
+    for (size_t i = 0; i < count; i++) {
+        double q = prob[actions[i]];
+        double expected = (double)samples * q;
+        double diff = (double)hits[actions[i]] - expected;
+        CHECK(q == 0 || hits[actions[i]] > 0);
+        CHECK(diff * diff <= 25.0 * expected * (1.0 - q) + 0.5);
+        listed += hits[actions[i]];
+    }
+    CHECK(listed == samples); /* nothing outside the list */
+}
+
 /** @brief Tests the sampling distribution in positions of several games. */
 static void test_sampling(void)
 {
@@ -528,6 +616,8 @@ static void test_sampling(void)
         for (int ply = 0; !hr_pos_is_over(&p); ply++) {
             if (ply % (b.cells / 2 + 1) == 0 || p.empty_count == 1)
                 check_distribution(&b, &p, &rng);
+            if (ply % (b.cells / 4 + 1) == 0 || p.empty_count == 1)
+                check_sweeping_distribution(&b, &p, &rng);
             hr_action a;
             CHECK(hr_pos_random_action(&b, &p, &rng, &a));
             CHECK(hr_pos_apply(&b, &p, a) == HR_OK);
@@ -535,16 +625,27 @@ static void test_sampling(void)
     }
 }
 
-/** @brief Tests both stopping modes of hr_pos_playout(). */
+/** @brief A way to pick moves, such as hr_pos_random_action(). */
+typedef bool (*action_fn)(const hr_board *board, const hr_pos *pos,
+                          hr_rng *rng, hr_action *out);
+
+/** @brief Tests both stopping modes of both kinds of playouts. */
 static void test_playout(void)
 {
+    static const hr_playout_fn playouts[] = {hr_pos_playout,
+                                             hr_pos_sweeping_playout};
+    static const action_fn pickers[] = {hr_pos_random_action,
+                                        hr_pos_sweeping_action};
     static const int pieces[] = {1, 3, 6, HR_MAX_PIECES};
 
     for (int n = 1; n <= HR_MAX_RADIUS; n++) {
         hr_board b;
         CHECK(hr_board_init(&b, n) == HR_OK);
         for (size_t k = 0; k < sizeof pieces / sizeof pieces[0]; k++) {
-            for (int seed = 0; seed < 300; seed++) {
+            for (int run = 0; run < 600; run++) {
+                int seed = run / 2;
+                hr_playout_fn playout = playouts[run % 2];
+                action_fn pick = pickers[run % 2];
                 hr_pos start, full, step, early, walk;
                 hr_rng r1, r2, r3, r4;
                 hr_action a;
@@ -553,9 +654,8 @@ static void test_playout(void)
                 r2 = r3 = r4 = r1;
 
                 full = step = early = walk = start;
-                hr_player w =
-                    hr_pos_playout(&b, &full, &r1, HR_PLAY_TO_END);
-                while (hr_pos_random_action(&b, &step, &r2, &a))
+                hr_player w = playout(&b, &full, &r1, HR_PLAY_TO_END);
+                while (pick(&b, &step, &r2, &a))
                     CHECK(hr_pos_apply(&b, &step, a) == HR_OK);
                 CHECK(same(&full, &step) && r1.state == r2.state);
                 CHECK(hr_pos_is_over(&full));
@@ -563,17 +663,23 @@ static void test_playout(void)
                 CHECK(full.score[0] + full.score[1] == b.cells);
 
                 /* Stops at the first position with a certain winner. */
-                CHECK(hr_pos_playout(&b, &early, &r3,
-                                     HR_PLAY_TO_DECIDED) == w);
+                CHECK(playout(&b, &early, &r3, HR_PLAY_TO_DECIDED) == w);
                 while (hr_pos_decided(&walk) == HR_NOBODY) {
-                    CHECK(hr_pos_random_action(&b, &walk, &r4, &a));
+                    CHECK(pick(&b, &walk, &r4, &a));
                     CHECK(hr_pos_apply(&b, &walk, a) == HR_OK);
                 }
                 CHECK(same(&early, &walk) && r3.state == r4.state);
 
                 /* Whatever follows, the winner stays the same. */
                 hr_rng_seed(&r3, (uint64_t)seed + 1000000u);
-                CHECK(hr_pos_playout(&b, &early, &r3, HR_PLAY_TO_END) == w);
+                CHECK(playout(&b, &early, &r3, HR_PLAY_TO_END) == w);
+
+                /* Nothing happens once the game is over. */
+                uint64_t state = r1.state;
+                a = 999;
+                CHECK(!pick(&b, &full, &r1, &a));
+                CHECK(playout(&b, &full, &r1, HR_PLAY_TO_END) == w);
+                CHECK(a == 999 && r1.state == state && same(&full, &step));
             }
         }
     }

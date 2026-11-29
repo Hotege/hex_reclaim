@@ -1,0 +1,119 @@
+/**
+ * @file hexreclaim_parallel.h
+ * @brief Random games and tree searches on several threads, with POSIX threads.
+ *
+ * This module is optional: it is the only one that starts threads, and it needs
+ * a POSIX system (link with `-pthread`, and with `-lm` for the tree search).
+ * The rest of the library remains plain C99.
+ *
+ * Like the rest of the library it has no mutable global state and does no I/O.
+ * It allocates no memory itself; the system allocates the threads. Each
+ * function starts its threads and waits for them before it returns, and the
+ * calling thread does a share of the work. If the system refuses to start a
+ * thread, the calling thread does its work instead.
+ *
+ * The tree search is parallelized at the root: independent searches of one
+ * position, each with its own seed, node array and table, run side by side, and
+ * their statistics of the root moves are added up.
+ */
+#ifndef HEXRECLAIM_PARALLEL_H
+#define HEXRECLAIM_PARALLEL_H
+
+#include "hexreclaim_mcts.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief Largest number of threads, and of searches run side by side. */
+#define HR_PARALLEL_MAX_THREADS 256
+
+/**
+ * @brief Plays many uniformly random games from a position and counts the wins.
+ *
+ * The games are played as by hr_pos_playout() with ::HR_PLAY_TO_DECIDED. They
+ * are dealt out in groups, each with a generator seeded from @p seed and the
+ * number of the group, so the result depends on the position, @p count and
+ * @p seed only, not on the number of threads or on their timing.
+ *
+ * @param[in]  board   The board.
+ * @param[in]  pos     Starting position.
+ * @param[in]  count   Number of games; may be 0.
+ * @param[in]  threads Number of threads to use, including the calling one, from
+ *                     1 to ::HR_PARALLEL_MAX_THREADS.
+ * @param[in]  seed    Seed of the random games.
+ * @param[out] wins    Receives the games won by P0 and by P1.
+ * @retval HR_OK      Success.
+ * @retval HR_ERR_ARG A pointer is NULL, board and position have different radii
+ *                    or @p threads is out of range; @p wins is left unmodified.
+ */
+hr_status hr_parallel_playouts(const hr_board *board, const hr_pos *pos,
+                               uint64_t count, unsigned threads, uint64_t seed,
+                               uint64_t wins[2]);
+
+/**
+ * @brief Runs several searches of one position, one thread each.
+ *
+ * Set up every search with hr_mcts_init() and, if wanted, hr_mcts_set_table(),
+ * each with its own node array, table and seed. This function then runs
+ * hr_mcts_run() on all of them side by side. It can be called repeatedly, and
+ * hr_mcts_advance() may be applied to every search between calls.
+ *
+ * Once one search has proven the position, the others stop soon, since nothing
+ * is left to learn. Until that happens each search does the same as it would
+ * alone; afterwards the number of iterations of the others depends on timing.
+ *
+ * @param searches   Array of @p count searches of the same position.
+ * @param count      Number of searches, from 1 to ::HR_PARALLEL_MAX_THREADS.
+ * @param iterations Number of iterations for each search.
+ * @retval HR_OK      Success.
+ * @retval HR_ERR_ARG @p searches is NULL, @p count is out of range, the
+ *                    searches are not of the same position or two of them share
+ *                    a node array or a table; nothing is run.
+ */
+hr_status hr_parallel_run(hr_mcts *searches, size_t count,
+                          uint32_t iterations);
+
+/**
+ * @brief Adds up what several searches know about the moves of their position.
+ *
+ * The visits and wins of a move are summed, up to `UINT32_MAX`. A move is
+ * proven if any search has proven it. The moves are listed by increasing
+ * action.
+ *
+ * @param[in]  searches Searches of the same position, as for hr_parallel_run().
+ * @param[in]  count    Number of searches, at least 1.
+ * @param[out] out      Buffer for the moves; may be NULL to only count them.
+ * @param[in]  cap      Maximum number of moves to write to @p out.
+ * @return The total number of moves, which may exceed @p cap.
+ */
+size_t hr_parallel_moves(const hr_mcts *searches, size_t count,
+                         hr_mcts_move *out, size_t cap);
+
+/**
+ * @brief Gets the move that several searches recommend together.
+ *
+ * Chooses among the moves of hr_parallel_moves() as hr_mcts_best() does: a
+ * proven win if there is one, otherwise the most visited move among those not
+ * proven to lose.
+ *
+ * @param searches Searches of the same position.
+ * @param count    Number of searches, at least 1.
+ * @return The recommended move.
+ */
+hr_mcts_move hr_parallel_best(const hr_mcts *searches, size_t count);
+
+/**
+ * @brief Gets the proven winner of the position, if any search knows it.
+ *
+ * @param searches Searches of the same position.
+ * @param count    Number of searches, at least 1.
+ * @return The player who wins with best play, or ::HR_NOBODY if not proven.
+ */
+hr_player hr_parallel_proven(const hr_mcts *searches, size_t count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HEXRECLAIM_PARALLEL_H */

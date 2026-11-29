@@ -266,7 +266,7 @@ static void test_history_and_buffers(void)
     CHECK(hr_history_move(&g, -1, &m) == HR_ERR_ARG);
     CHECK(hr_history_move(&g, 0, NULL) == HR_ERR_ARG);
 
-    for (int s = HR_OK; s <= HR_ERR_NO_HISTORY; s++)
+    for (int s = HR_OK; s <= HR_ERR_LIMIT; s++)
         CHECK(hr_status_str((hr_status)s)[0] != '\0');
     CHECK(hr_status_str((hr_status)100) != NULL);
 }
