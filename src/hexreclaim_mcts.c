@@ -20,6 +20,28 @@
  * index of one referring node, whose child index holds the next one, and so on;
  * the last one holds the displaced visit count. Following the chain once the
  * new place of the block is known updates every pointer.
+ *
+ * Threads can share a search, see hr_mcts_run_shared(). The code that runs
+ * iterations serves both cases: its argument `shared` is a constant in each
+ * caller, and every access to memory that other threads may write goes through
+ * the functions load(), replace(), add() and store(), which are atomic in a
+ * shared search and plain otherwise. All atomic accesses are sequentially
+ * consistent; they cost little next to a playout. In a shared search:
+ *
+ * - A node gets its children from one thread, which claims it first by setting
+ *   the busy bit, fills the children and then publishes their number. Others
+ *   look at the children, and at hr_mcts_node::first_child, only after they
+ *   have seen the number. It does not change any more.
+ * - Blocks of nodes are reserved by moving hr_mcts::used.
+ * - A table slot is claimed by writing ::ENTRY_BUSY into it, and published by
+ *   writing the index of the children over that. A published slot does not
+ *   change. Two threads may enter equal positions into different slots, or
+ *   expand two nodes of equal positions; that costs memory, nothing else.
+ * - A visit is counted on the way down, the win on the way back: the virtual
+ *   loss.
+ * - A proof is set once. The threads that set the last proofs among the
+ *   children of a node cannot both miss the other's, so one of them proves the
+ *   node.
  */
 #include "hexreclaim_mcts.h"
 
@@ -30,25 +52,134 @@
 #define TABLE_PROBES 8
 
 /**
- * @name Flags of hr_mcts_node::mark, used while the tree is compacted
- * @{
+ * @brief hr_mcts_entry::first_child of a slot that a thread is writing. No
+ *        block of children starts at this index.
  */
-#define MARK_LIVE 1u  /**< The node is kept. */
-#define MARK_FIRST 2u /**< The node is the first of a block that is kept. */
-#define MARK_CHAIN 4u /**< Its visit count starts a chain of referring nodes. */
-#define MARK_LAST 8u  /**< Its child index ends a chain: it holds the visit
-                           count that the chain displaced. */
-/** @} */
-
-/* Fails to compile if the bit fields of a node became too narrow. */
-typedef char hr_mcts_fields_fit[(HR_ACTION_LIMIT <= 2048 &&
-                                 HR_MAX_MOVES < 2048) ? 1 : -1];
+#define ENTRY_BUSY UINT32_MAX
 
 /**
- * @brief Encodes a proven winner for hr_mcts_node::proven.
+ * @name Marks in hr_mcts_node::info, used while the tree is compacted
+ * @{
+ */
+#define MARK_LIVE 0x10000000u  /**< The node is kept. */
+#define MARK_FIRST 0x20000000u /**< The node is the first of a block that is
+                                    kept. */
+#define MARK_CHAIN 0x40000000u /**< Its visit count starts a chain of referring
+                                    nodes. */
+#define MARK_LAST 0x80000000u  /**< Its child index ends a chain: it holds the
+                                    visit count that the chain displaced. */
+/** @} */
+
+/* Fails to compile if the parts of hr_mcts_node::info became too narrow. */
+typedef char hr_mcts_fields_fit[(HR_ACTION_LIMIT <= 2048 &&
+                                 HR_MAX_MOVES <= HR_MCTS_INFO_CHILDREN)
+                                    ? 1 : -1];
+
+/*
+ * Whether threads can share a search: the compiler offers the atomic builtins
+ * of GCC, and the processor can do them on 32 bits without locks.
+ */
+#if !defined(HR_NO_BUILTINS) && defined(__ATOMIC_SEQ_CST) && \
+    defined(__GCC_ATOMIC_INT_LOCK_FREE)
+#if __GCC_ATOMIC_INT_LOCK_FREE == 2
+#define SHARED_SEARCH 1
+#endif
+#endif
+#ifndef SHARED_SEARCH
+#define SHARED_SEARCH 0
+#endif
+
+/* ========================================================== Shared memory */
+
+/**
+ * @brief Reads a word that other threads of a shared search may write.
+ *
+ * @param word   The word.
+ * @param shared Whether the search is shared.
+ * @return Its value.
+ */
+static inline uint32_t load(const uint32_t *word, bool shared)
+{
+#if SHARED_SEARCH
+    if (shared)
+        return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+#endif
+    (void)shared;
+    return *word;
+}
+
+/**
+ * @brief Replaces a word if it still holds the value expected.
+ *
+ * @param         word     The word.
+ * @param[in,out] expected The value expected; receives the value found if it is
+ *                         another one.
+ * @param         desired  The new value.
+ * @param         shared   Whether the search is shared.
+ * @return `true` if the word was replaced.
+ */
+static inline bool replace(uint32_t *word, uint32_t *expected,
+                           uint32_t desired, bool shared)
+{
+#if SHARED_SEARCH
+    if (shared)
+        return __atomic_compare_exchange_n(word, expected, desired, false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+    (void)shared;
+    if (*word != *expected) {
+        *expected = *word;
+        return false;
+    }
+    *word = desired;
+    return true;
+}
+
+/**
+ * @brief Adds to a counter.
+ *
+ * @param word   The counter.
+ * @param amount What to add.
+ * @param shared Whether the search is shared.
+ */
+static inline void add(uint32_t *word, uint32_t amount, bool shared)
+{
+#if SHARED_SEARCH
+    if (shared) {
+        __atomic_fetch_add(word, amount, __ATOMIC_SEQ_CST);
+        return;
+    }
+#endif
+    (void)shared;
+    *word += amount;
+}
+
+/**
+ * @brief Writes a word that other threads of a shared search may read.
+ *
+ * @param word   The word.
+ * @param value  The new value.
+ * @param shared Whether the search is shared.
+ */
+static inline void store(uint32_t *word, uint32_t value, bool shared)
+{
+#if SHARED_SEARCH
+    if (shared) {
+        __atomic_store_n(word, value, __ATOMIC_SEQ_CST);
+        return;
+    }
+#endif
+    (void)shared;
+    *word = value;
+}
+
+/* ================================================================== Nodes */
+
+/**
+ * @brief Encodes a proven winner as hr_mcts_info_proven() returns it.
  *
  * @param winner ::HR_P0 or ::HR_P1.
- * @return The field value.
+ * @return The value.
  */
 static unsigned proof_of(int winner)
 {
@@ -56,9 +187,9 @@ static unsigned proof_of(int winner)
 }
 
 /**
- * @brief Decodes hr_mcts_node::proven.
+ * @brief Decodes the value of hr_mcts_info_proven().
  *
- * @param proven The field value.
+ * @param proven The value.
  * @return The proven winner, or ::HR_NOBODY.
  */
 static hr_player proven_winner(unsigned proven)
@@ -67,24 +198,123 @@ static hr_player proven_winner(unsigned proven)
 }
 
 /**
+ * @brief Gets the number of children of a node.
+ *
+ * Only after this has returned a number other than 0 may the index of the first
+ * child be read in a shared search.
+ *
+ * @param node   The node.
+ * @param shared Whether the search is shared.
+ * @return The number; 0 if not expanded.
+ */
+static inline unsigned children_of(const hr_mcts_node *node, bool shared)
+{
+    return hr_mcts_info_children(load(&node->info, shared));
+}
+
+/**
+ * @brief Gets the proof of a node.
+ *
+ * @param node   The node.
+ * @param shared Whether the search is shared.
+ * @return 0, or proof_of() the proven winner.
+ */
+static inline unsigned proof_in(const hr_mcts_node *node, bool shared)
+{
+    return hr_mcts_info_proven(load(&node->info, shared));
+}
+
+/**
+ * @brief Gets the action that leads to a node.
+ *
+ * @param node   The node.
+ * @param shared Whether the search is shared.
+ * @return The action.
+ */
+static inline hr_action action_of(const hr_mcts_node *node, bool shared)
+{
+    return hr_mcts_info_action(load(&node->info, shared));
+}
+
+/**
+ * @brief Proves a node, unless it is proven already.
+ *
+ * @param node   The node.
+ * @param proof  proof_of() the winner.
+ * @param shared Whether the search is shared.
+ */
+static void set_proof(hr_mcts_node *node, unsigned proof, bool shared)
+{
+    uint32_t info = load(&node->info, shared);
+
+    while (hr_mcts_info_proven(info) == 0 &&
+           !replace(&node->info, &info,
+                    info | (uint32_t)proof << HR_MCTS_INFO_PROVEN_SHIFT,
+                    shared)) {
+    }
+}
+
+/**
+ * @brief Claims a node without children, to give it some.
+ *
+ * @param node   The node.
+ * @param shared Whether the search is shared.
+ * @return `false` if the node has children or another thread has claimed it.
+ */
+static bool claim(hr_mcts_node *node, bool shared)
+{
+    uint32_t info = load(&node->info, shared);
+
+    do {
+        if ((info & (HR_MCTS_INFO_BUSY | HR_MCTS_INFO_CHILDREN)) != 0)
+            return false;
+    } while (!replace(&node->info, &info, info | HR_MCTS_INFO_BUSY, shared));
+    return true;
+}
+
+/**
+ * @brief Ends the claim of a node and publishes its children.
+ *
+ * @param node     A claimed node.
+ * @param children Their number, 0 if the node got none. The index of the first
+ *                 one must have been written.
+ * @param shared   Whether the search is shared.
+ */
+static void release(hr_mcts_node *node, unsigned children, bool shared)
+{
+    uint32_t info = load(&node->info, shared);
+
+    while (!replace(&node->info, &info,
+                    (info & ~HR_MCTS_INFO_BUSY) | children, shared)) {
+    }
+}
+
+/* ===================================================== Transposition table */
+
+/**
  * @brief Finds the table slot of a position.
  *
  * Examines a few slots, starting where the hash points. Entries are never
- * removed, so a free slot ends the search.
+ * removed, so a free slot ends the search. In a shared search, slots that other
+ * threads are writing are passed over, and a free slot may be taken by the time
+ * the caller looks at it.
  *
  * @param search A search with a table.
  * @param key    Hash of the position.
+ * @param shared Whether the search is shared.
  * @return The slot holding the key, else the free slot where it belongs, else
  *         NULL if all slots examined hold other positions.
  */
-static hr_mcts_entry *find_slot(const hr_mcts *search, uint64_t key)
+static hr_mcts_entry *find_slot(const hr_mcts *search, uint64_t key,
+                                bool shared)
 {
     uint32_t size = search->table_size;
     uint32_t i = (uint32_t)(((key >> 32) * size) >> 32);
 
     for (int probe = 0; probe < TABLE_PROBES; probe++) {
         hr_mcts_entry *entry = &search->table[i];
-        if (entry->first_child == 0 || entry->key == key)
+        uint32_t first = load(&entry->first_child, shared);
+        if (first == 0 || (first != ENTRY_BUSY && entry->key == key))
             return entry;
         i = i + 1 < size ? i + 1 : 0;
     }
@@ -97,41 +327,86 @@ static hr_mcts_entry *find_slot(const hr_mcts *search, uint64_t key)
  * @param search The search.
  * @param node   A node without children.
  * @param pos    The position of the node.
- * @return `true` if the table knew the position.
+ * @param shared Whether the search is shared.
+ * @return `true` if the node got children this way.
  */
-static bool share(const hr_mcts *search, hr_mcts_node *node, const hr_pos *pos)
+static bool share(const hr_mcts *search, hr_mcts_node *node, const hr_pos *pos,
+                  bool shared)
 {
     if (search->table_size == 0)
         return false;
 
-    const hr_mcts_entry *entry = find_slot(search, hr_pos_hash(pos));
-    if (entry == NULL || entry->first_child == 0)
+    uint64_t key = hr_pos_hash(pos);
+    const hr_mcts_entry *entry = find_slot(search, key, shared);
+    if (entry == NULL)
         return false;
-    node->first_child = entry->first_child;
-    node->children = entry->children;
+    uint32_t first = load(&entry->first_child, shared);
+    /* A free slot may have been taken by now, for any position. */
+    if (first == 0 || first == ENTRY_BUSY || entry->key != key ||
+        !claim(node, shared))
+        return false;
+    node->first_child = first;
+    release(node, entry->children, shared);
     return true;
 }
 
 /**
  * @brief Enters the children of an expanded node into the table, if possible.
  *
- * @param search The search.
- * @param node   A node that has just been expanded.
- * @param pos    The position of the node.
+ * A shared search keeps the entry it has for a position. Otherwise the last
+ * one entered counts.
+ *
+ * @param search   The search.
+ * @param first    Index of the first child.
+ * @param children Number of children.
+ * @param pos      The position of the node.
+ * @param shared   Whether the search is shared.
  */
-static void record(const hr_mcts *search, const hr_mcts_node *node,
-                   const hr_pos *pos)
+static void record(const hr_mcts *search, uint32_t first, uint32_t children,
+                   const hr_pos *pos, bool shared)
 {
     if (search->table_size == 0)
         return;
 
     uint64_t key = hr_pos_hash(pos);
-    hr_mcts_entry *entry = find_slot(search, key);
-    if (entry != NULL) {
+    for (;;) {
+        hr_mcts_entry *entry = find_slot(search, key, shared);
+        if (entry == NULL)
+            return;
+        if (shared) {
+            uint32_t found = 0;
+            if (!replace(&entry->first_child, &found, ENTRY_BUSY, true)) {
+                if (found != ENTRY_BUSY && entry->key == key)
+                    return; /* the position is known */
+                continue;   /* the slot was taken meanwhile: look again */
+            }
+        }
         entry->key = key;
-        entry->first_child = node->first_child;
-        entry->children = node->children;
+        entry->children = children;
+        store(&entry->first_child, first, shared);
+        return;
     }
+}
+
+/* ============================================================= Iterations */
+
+/**
+ * @brief Takes unused nodes from the node array.
+ *
+ * @param search The search.
+ * @param count  Number of nodes.
+ * @param shared Whether the search is shared.
+ * @return Index of the first node, or 0 if there is no room for them.
+ */
+static uint32_t reserve(hr_mcts *search, uint32_t count, bool shared)
+{
+    uint32_t used = load(&search->used, shared);
+
+    do {
+        if (count > search->capacity - used)
+            return 0;
+    } while (!replace(&search->used, &used, used + count, shared));
+    return used;
 }
 
 /**
@@ -146,35 +421,39 @@ static void record(const hr_mcts *search, const hr_mcts_node *node,
  * @param node   A node without children.
  * @param pos    The position of the node.
  * @param rng    Generator that orders the children.
- * @return `true` if the node was expanded.
+ * @param shared Whether the search is shared.
+ * @return `true` if the node was expanded. In a shared search it may have
+ *         children although this returns `false`, from another thread.
  */
 static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos,
-                   hr_rng *rng)
+                   hr_rng *rng, bool shared)
 {
     hr_action actions[HR_MAX_MOVES];
     size_t count =
         hr_pos_actions(&search->board, pos, actions, HR_MAX_MOVES);
 
-    if (count == 0 || count > search->capacity - search->used)
+    if (count == 0 || !claim(node, shared))
         return false;
+    uint32_t first = reserve(search, (uint32_t)count, shared);
+    if (first == 0) {
+        release(node, 0, shared);
+        return false;
+    }
 
-    node->first_child = search->used;
-    node->children = (unsigned)count;
     /* Take the actions in random order. */
-    for (size_t left = count; left > 0; left--) {
+    hr_mcts_node *child = &search->nodes[first];
+    for (size_t left = count; left > 0; left--, child++) {
         size_t i = hr_rng_below(rng, (uint32_t)left);
-        hr_mcts_node *child = &search->nodes[search->used++];
 
         child->visits = 0;
         child->wins = 0;
         child->first_child = 0;
-        child->action = actions[i];
-        child->children = 0;
-        child->proven = 0;
-        child->mark = 0;
+        child->info = (uint32_t)actions[i] << HR_MCTS_INFO_ACTION_SHIFT;
         actions[i] = actions[left - 1];
     }
-    record(search, node, pos);
+    node->first_child = first;
+    release(node, (unsigned)count, shared);
+    record(search, first, (uint32_t)count, pos, shared);
     return true;
 }
 
@@ -186,15 +465,18 @@ static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos,
  * @param search The search.
  * @param node   An expanded node that is not proven.
  * @param mover  The player to move at the node.
+ * @param shared Whether the search is shared.
  * @return The chosen child.
  */
-static hr_mcts_node *select_child(const hr_mcts *search,
-                                  const hr_mcts_node *node, int mover)
+static inline hr_mcts_node *select_child(const hr_mcts *search,
+                                         const hr_mcts_node *node, int mover,
+                                         bool shared)
 {
+    unsigned children = children_of(node, shared);
     hr_mcts_node *child = &search->nodes[node->first_child];
     hr_mcts_node *best = child;
     unsigned loss = proof_of(mover ^ 1);
-    uint32_t total = node->visits;
+    uint32_t total;
     double best_value = -1.0;
 
     if (search->table_size != 0) {
@@ -203,22 +485,26 @@ static hr_mcts_node *select_child(const hr_mcts *search,
          * through them, and take a win that another path has proven.
          */
         total = 0;
-        for (unsigned i = 0; i < node->children; i++) {
-            if (child[i].proven == proof_of(mover))
+        for (unsigned i = 0; i < children; i++) {
+            if (proof_in(&child[i], shared) == proof_of(mover))
                 return &child[i];
-            total += child[i].visits;
+            total += load(&child[i].visits, shared);
         }
+    } else {
+        /* A shared search has counted this iteration already. */
+        total = load(&node->visits, shared) - (shared ? 1u : 0u);
     }
     double log_visits = total > 1 ? log((double)total) : 0.0;
 
-    for (unsigned i = 0; i < node->children; i++) {
-        if (child[i].visits == 0)
+    for (unsigned i = 0; i < children; i++) {
+        uint32_t visits = load(&child[i].visits, shared);
+        if (visits == 0)
             return &child[i];
-        if (child[i].proven == loss)
+        if (proof_in(&child[i], shared) == loss)
             continue;
 
-        double inverse = 1.0 / (double)child[i].visits;
-        double value = (double)child[i].wins * inverse +
+        double inverse = 1.0 / (double)visits;
+        double value = (double)load(&child[i].wins, shared) * inverse +
                        search->exploration * sqrt(log_visits * inverse);
         if (value > best_value) {
             best_value = value;
@@ -235,30 +521,54 @@ static hr_mcts_node *select_child(const hr_mcts *search,
  * @param node   An expanded node that is not proven.
  * @param mover  The player to move at the node.
  * @param proof  The proof of the child just proven.
+ * @param shared Whether the search is shared.
  */
 static void prove_from_child(const hr_mcts *search, hr_mcts_node *node,
-                             int mover, unsigned proof)
+                             int mover, unsigned proof, bool shared)
 {
-    if (proof == proof_of(mover)) { /* one winning move is enough */
-        node->proven = proof;
-        return;
+    if (proof != proof_of(mover)) { /* else one winning move is enough */
+        unsigned children = children_of(node, shared);
+        const hr_mcts_node *child = &search->nodes[node->first_child];
+        for (unsigned i = 0; i < children; i++) {
+            if (proof_in(&child[i], shared) != proof)
+                return; /* some move is not yet known to lose */
+        }
     }
+    set_proof(node, proof, shared);
+}
 
-    const hr_mcts_node *child = &search->nodes[node->first_child];
-    for (unsigned i = 0; i < node->children; i++) {
-        if (child[i].proven != proof)
-            return; /* some move is not yet known to lose */
-    }
-    node->proven = proof;
+/**
+ * @brief Counts an iteration that enters a node.
+ *
+ * A shared search counts it at once, so that other threads see it. Its win is
+ * added later: until then it looks like a loss, a virtual loss. Otherwise the
+ * visit is counted together with the win.
+ *
+ * @param node   A node below the root.
+ * @param shared Whether the search is shared.
+ * @return The number of iterations that entered the node before.
+ */
+static inline uint32_t enter(hr_mcts_node *node, bool shared)
+{
+#if SHARED_SEARCH
+    if (shared)
+        return __atomic_fetch_add(&node->visits, 1, __ATOMIC_SEQ_CST);
+#endif
+    (void)shared;
+    return node->visits;
 }
 
 /**
  * @brief Runs one iteration: selection, expansion, playout, backpropagation.
  *
- * @param search A search whose root is not proven.
+ * @param search A search whose root was not proven.
  * @param rng    Generator for expansion and playout.
+ * @param before Iterations that entered the root before; a shared search has
+ *               counted this one already.
+ * @param shared Whether the search is shared.
  */
-static void iterate(hr_mcts *search, hr_rng *rng)
+static inline void iterate(hr_mcts *search, hr_rng *rng, uint32_t before,
+                           bool shared)
 {
     uint32_t path[HR_MAX_PLIES + 1];
     int depth = 0;
@@ -267,32 +577,43 @@ static void iterate(hr_mcts *search, hr_rng *rng)
     path[0] = 0;
 
     /* Descend while the node has children or can share those of another. */
-    while (node->proven == 0 &&
-           (node->children != 0 || share(search, node, &pos))) {
-        hr_mcts_node *next = select_child(search, node, pos.turn);
+    while (proof_in(node, shared) == 0 &&
+           (children_of(node, shared) != 0 ||
+            share(search, node, &pos, shared))) {
+        hr_mcts_node *next = select_child(search, node, pos.turn, shared);
         /* Fails only if two positions have the same hash. */
-        if (hr_pos_apply(&search->board, &pos, (hr_action)next->action) !=
+        if (hr_pos_apply(&search->board, &pos, action_of(next, shared)) !=
             HR_OK)
             break;
         node = next;
         path[++depth] = (uint32_t)(node - search->nodes);
+        before = enter(node, shared);
     }
 
-    /* A leaf is expanded when it is reached for the second time. */
-    if (node->proven == 0 && node->children == 0 && node->visits > 0 &&
-        expand(search, node, &pos, rng)) {
-        node = select_child(search, node, pos.turn);
-        hr_pos_apply(&search->board, &pos, (hr_action)node->action);
+    /*
+     * A leaf is expanded when it is reached for the second time. In a shared
+     * search, the first thread to reach it may not have noticed yet that the
+     * winner is certain there, so that is looked at first.
+     */
+    if (proof_in(node, shared) == 0 && children_of(node, shared) == 0 &&
+        before > 0 && (!shared || hr_pos_decided(&pos) == HR_NOBODY) &&
+        expand(search, node, &pos, rng, shared)) {
+        node = select_child(search, node, pos.turn, shared);
+        hr_pos_apply(&search->board, &pos, action_of(node, shared));
         path[++depth] = (uint32_t)(node - search->nodes);
+        enter(node, shared);
     }
 
-    if (node->proven == 0) {
+    unsigned proof = proof_in(node, shared);
+    if (proof == 0) {
         hr_player decided = hr_pos_decided(&pos);
-        if (decided != HR_NOBODY)
-            node->proven = proof_of(decided);
+        if (decided != HR_NOBODY) {
+            proof = proof_of(decided);
+            set_proof(node, proof, shared);
+        }
     }
-    int winner = node->proven != 0
-                     ? (int)proven_winner(node->proven)
+    int winner = proof != 0
+                     ? (int)proven_winner(proof)
                      : (int)search->playout(&search->board, &pos, rng,
                                             HR_PLAY_TO_DECIDED);
 
@@ -301,12 +622,13 @@ static void iterate(hr_mcts *search, hr_rng *rng)
         /* Turns alternate, so the depth tells who moves at the node. */
         int mover = search->root.turn ^ (d & 1);
 
-        n->visits++;
-        n->wins += winner != mover; /* won by who moved into the node */
-        if (d < depth && n->proven == 0) {
-            unsigned proof = search->nodes[path[d + 1]].proven;
-            if (proof != 0)
-                prove_from_child(search, n, mover, proof);
+        if (!shared)
+            n->visits++;
+        add(&n->wins, winner != mover, shared); /* won by who moved there */
+        if (d < depth && proof_in(n, shared) == 0) {
+            unsigned below = proof_in(&search->nodes[path[d + 1]], shared);
+            if (below != 0)
+                prove_from_child(search, n, mover, below, shared);
         }
     }
 }
@@ -338,16 +660,13 @@ hr_status hr_mcts_init(hr_mcts *search, const hr_board *board,
     nodes[0].visits = 0;
     nodes[0].wins = 0;
     nodes[0].first_child = 0;
-    nodes[0].action = 0;
-    nodes[0].children = 0;
-    nodes[0].proven = 0;
-    nodes[0].mark = 0;
+    nodes[0].info = 0;
     /* Cannot fail: the capacity was checked above. */
-    expand(search, &nodes[0], &search->root, &search->rng);
+    expand(search, &nodes[0], &search->root, &search->rng, false);
 
     hr_player decided = hr_pos_decided(&search->root);
     if (decided != HR_NOBODY)
-        nodes[0].proven = proof_of(decided);
+        set_proof(&nodes[0], proof_of(decided), false);
     return HR_OK;
 }
 
@@ -382,7 +701,7 @@ static void mark_live(hr_mcts *search)
     block_cursor stack[HR_MAX_PLIES + 1];
     int depth = 1;
 
-    nodes[0].mark = MARK_LIVE | MARK_FIRST;
+    nodes[0].info |= MARK_LIVE | MARK_FIRST;
     stack[0].next = 0;
     stack[0].end = 1;
     while (depth > 0) {
@@ -392,21 +711,22 @@ static void mark_live(hr_mcts *search)
             continue;
         }
         hr_mcts_node *node = &nodes[top->next++];
-        if (node->children == 0 ||
-            (nodes[node->first_child].mark & MARK_FIRST) != 0)
+        unsigned children = children_of(node, false);
+        if (children == 0 ||
+            (nodes[node->first_child].info & MARK_FIRST) != 0)
             continue;
         /*
          * A path cannot be longer than a game, unless two positions have the
          * same hash. Then the tree is cut here.
          */
         if (depth > HR_MAX_PLIES) {
-            node->children = 0;
+            node->info &= ~HR_MCTS_INFO_CHILDREN;
             continue;
         }
-        uint32_t first = node->first_child, end = first + node->children;
+        uint32_t first = node->first_child, end = first + children;
         for (uint32_t i = first; i < end; i++)
-            nodes[i].mark |= MARK_LIVE;
-        nodes[first].mark |= MARK_FIRST;
+            nodes[i].info |= MARK_LIVE;
+        nodes[first].info |= MARK_FIRST;
         stack[depth].next = first;
         stack[depth].end = end;
         depth++;
@@ -424,9 +744,9 @@ static void thread_reference(hr_mcts_node *nodes, uint32_t index)
     hr_mcts_node *node = &nodes[index];
     hr_mcts_node *head = &nodes[node->first_child];
 
-    if ((head->mark & MARK_CHAIN) == 0) {
-        head->mark |= MARK_CHAIN;
-        node->mark |= MARK_LAST;
+    if ((head->info & MARK_CHAIN) == 0) {
+        head->info |= MARK_CHAIN;
+        node->info |= MARK_LAST;
     }
     node->first_child = head->visits;
     head->visits = index;
@@ -443,15 +763,15 @@ static void unthread_block(hr_mcts_node *nodes, uint32_t index, uint32_t place)
 {
     hr_mcts_node *head = &nodes[index];
 
-    if ((head->mark & MARK_CHAIN) == 0)
+    if ((head->info & MARK_CHAIN) == 0)
         return;
-    head->mark &= ~MARK_CHAIN;
+    head->info &= ~MARK_CHAIN;
     for (uint32_t i = head->visits;;) {
         hr_mcts_node *node = &nodes[i];
         uint32_t link = node->first_child;
         node->first_child = place;
-        if ((node->mark & MARK_LAST) != 0) {
-            node->mark &= ~MARK_LAST;
+        if ((node->info & MARK_LAST) != 0) {
+            node->info &= ~MARK_LAST;
             head->visits = link;
             return;
         }
@@ -473,11 +793,11 @@ static void compact(hr_mcts *search)
 
     /* Updates the pointers to later blocks and chains those to earlier ones. */
     for (uint32_t i = 0; i < search->used; i++) {
-        if ((nodes[i].mark & MARK_LIVE) == 0)
+        if ((nodes[i].info & MARK_LIVE) == 0)
             continue;
-        if ((nodes[i].mark & MARK_FIRST) != 0)
+        if ((nodes[i].info & MARK_FIRST) != 0)
             unthread_block(nodes, i, place);
-        if (nodes[i].children != 0)
+        if (children_of(&nodes[i], false) != 0)
             thread_reference(nodes, i);
         place++;
     }
@@ -485,12 +805,12 @@ static void compact(hr_mcts *search)
     /* Updates the pointers to earlier blocks and moves the nodes. */
     place = 0;
     for (uint32_t i = 0; i < search->used; i++) {
-        if ((nodes[i].mark & MARK_LIVE) == 0)
+        if ((nodes[i].info & MARK_LIVE) == 0)
             continue;
-        if ((nodes[i].mark & MARK_FIRST) != 0)
+        if ((nodes[i].info & MARK_FIRST) != 0)
             unthread_block(nodes, i, place);
         nodes[place] = nodes[i];
-        nodes[place].mark = 0;
+        nodes[place].info &= ~HR_MCTS_INFO_MARKS;
         place++;
     }
     search->used = place;
@@ -509,20 +829,21 @@ static void compact(hr_mcts *search)
 static void relearn(hr_mcts *search, const hr_mcts_node *node,
                     const hr_pos *pos)
 {
-    if (node->children == 0)
+    unsigned children = children_of(node, false);
+    if (children == 0)
         return;
 
     hr_mcts_node *child = &search->nodes[node->first_child];
-    if ((child->mark & MARK_FIRST) != 0)
+    if ((child->info & MARK_FIRST) != 0)
         return;
-    child->mark |= MARK_FIRST;
-    record(search, node, pos);
+    child->info |= MARK_FIRST;
+    record(search, node->first_child, children, pos, false);
 
-    for (unsigned i = 0; i < node->children; i++) {
-        if (child[i].children == 0)
+    for (unsigned i = 0; i < children; i++) {
+        if (children_of(&child[i], false) == 0)
             continue;
         hr_pos next = *pos;
-        if (hr_pos_apply(&search->board, &next, (hr_action)child[i].action) ==
+        if (hr_pos_apply(&search->board, &next, action_of(&child[i], false)) ==
             HR_OK)
             relearn(search, &child[i], &next);
     }
@@ -539,13 +860,15 @@ static void settle_root(hr_mcts *search)
     hr_player decided = hr_pos_decided(&search->root);
 
     if (decided != HR_NOBODY) {
-        root->proven = proof_of(decided);
+        set_proof(root, proof_of(decided), false);
         return;
     }
-    for (unsigned i = 0; i < root->children && root->proven == 0; i++) {
-        unsigned proof = search->nodes[root->first_child + i].proven;
+    unsigned children = children_of(root, false);
+    for (unsigned i = 0; i < children && proof_in(root, false) == 0; i++) {
+        unsigned proof =
+            proof_in(&search->nodes[root->first_child + i], false);
         if (proof != 0)
-            prove_from_child(search, root, search->root.turn, proof);
+            prove_from_child(search, root, search->root.turn, proof, false);
     }
 }
 
@@ -566,35 +889,37 @@ hr_status hr_mcts_advance(hr_mcts *search, hr_action action)
      * of the blocked directions of a piece. The root has all of them.
      */
     const hr_mcts_node *root = &search->nodes[0];
-    hr_mcts_node kept = {0, 0, 0, 0, 0, 0, 0}; /* a node not yet visited */
-    for (unsigned i = 0; i < root->children; i++) {
+    hr_mcts_node kept = {0, 0, 0, 0}; /* a node not yet visited */
+    for (unsigned i = 0; i < children_of(root, false); i++) {
         const hr_mcts_node *child = &search->nodes[root->first_child + i];
         hr_pos reached = search->root;
-        if (hr_pos_apply(&search->board, &reached, (hr_action)child->action) ==
+        if (hr_pos_apply(&search->board, &reached, action_of(child, false)) ==
                 HR_OK &&
             memcmp(&reached, &next, sizeof next) == 0) {
             kept = *child;
             break;
         }
     }
-    if (kept.children == 0 && !share(search, &kept, &next) &&
+    if (children_of(&kept, false) == 0 &&
+        !share(search, &kept, &next, false) &&
         hr_pos_actions(&search->board, &next, NULL, 0) >= search->capacity)
         return HR_ERR_ARG;
 
     search->root = next;
     search->nodes[0] = kept;
-    search->nodes[0].action = 0;
+    search->nodes[0].info &=
+        ~((uint32_t)0x7FFu << HR_MCTS_INFO_ACTION_SHIFT);
     compact(search);
 
     if (search->table_size != 0) {
         memset(search->table, 0, search->table_size * sizeof *search->table);
         relearn(search, &search->nodes[0], &search->root);
         for (uint32_t i = 0; i < search->used; i++)
-            search->nodes[i].mark = 0;
+            search->nodes[i].info &= ~HR_MCTS_INFO_MARKS;
     }
     /* Cannot fail: the room was checked above. */
-    if (search->nodes[0].children == 0)
-        expand(search, &search->nodes[0], &search->root, &search->rng);
+    if (children_of(&search->nodes[0], false) == 0)
+        expand(search, &search->nodes[0], &search->root, &search->rng, false);
     settle_root(search);
     return HR_OK;
 }
@@ -609,12 +934,44 @@ uint32_t hr_mcts_run(hr_mcts *search, uint32_t iterations)
      */
     hr_rng rng = search->rng;
 
-    while (done < iterations && root->proven == 0 &&
+    while (done < iterations && proof_in(root, false) == 0 &&
            root->visits < UINT32_MAX) {
-        iterate(search, &rng);
+        iterate(search, &rng, root->visits, false);
         done++;
     }
     search->rng = rng;
+    return done;
+}
+
+bool hr_mcts_shared_supported(void)
+{
+    return SHARED_SEARCH;
+}
+
+uint32_t hr_mcts_run_shared(hr_mcts *search, hr_rng *rng, uint32_t iterations)
+{
+    uint32_t done = 0;
+#if SHARED_SEARCH
+    hr_mcts_node *root = &search->nodes[0];
+    hr_rng own = *rng; /* generators of threads may be neighbors in memory */
+
+    while (done < iterations && proof_in(root, true) == 0) {
+        /* Count the iteration at the root, unless the count is full. */
+        uint32_t before = load(&root->visits, true);
+        while (before < UINT32_MAX &&
+               !replace(&root->visits, &before, before + 1, true)) {
+        }
+        if (before == UINT32_MAX)
+            break;
+        iterate(search, &own, before, true);
+        done++;
+    }
+    *rng = own;
+#else
+    (void)search;
+    (void)rng;
+    (void)iterations;
+#endif
     return done;
 }
 
@@ -627,10 +984,10 @@ uint32_t hr_mcts_run(hr_mcts *search, uint32_t iterations)
 static hr_mcts_move move_of(const hr_mcts_node *node)
 {
     hr_mcts_move move;
-    move.action = (hr_action)node->action;
+    move.action = action_of(node, false);
     move.visits = node->visits;
     move.wins = node->wins;
-    move.proven = proven_winner(node->proven);
+    move.proven = proven_winner(proof_in(node, false));
     return move;
 }
 
@@ -641,11 +998,12 @@ hr_mcts_move hr_mcts_best(const hr_mcts *search)
     const hr_mcts_node *best = child;
     int best_rank = -1;
 
-    for (unsigned i = 0; i < root->children; i++) {
+    for (unsigned i = 0; i < children_of(root, false); i++) {
         /* 2: proven win, 1: open, 0: proven loss. */
-        int rank = child[i].proven == 0 ? 1
-                   : child[i].proven == proof_of(search->root.turn) ? 2
-                                                                    : 0;
+        unsigned proof = proof_in(&child[i], false);
+        int rank = proof == 0 ? 1
+                   : proof == proof_of(search->root.turn) ? 2
+                                                          : 0;
         if (rank > best_rank ||
             (rank == best_rank &&
              (child[i].visits > best->visits ||
@@ -662,9 +1020,11 @@ size_t hr_mcts_moves(const hr_mcts *search, hr_mcts_move *out, size_t cap)
 {
     const hr_mcts_node *root = &search->nodes[0];
 
-    for (unsigned i = 0; out != NULL && i < root->children && i < cap; i++)
+    unsigned children = children_of(root, false);
+
+    for (unsigned i = 0; out != NULL && i < children && i < cap; i++)
         out[i] = move_of(&search->nodes[root->first_child + i]);
-    return root->children;
+    return children;
 }
 
 uint32_t hr_mcts_iterations(const hr_mcts *search)
@@ -674,5 +1034,5 @@ uint32_t hr_mcts_iterations(const hr_mcts *search)
 
 hr_player hr_mcts_proven(const hr_mcts *search)
 {
-    return proven_winner(search->nodes[0].proven);
+    return proven_winner(proof_in(&search->nodes[0], false));
 }

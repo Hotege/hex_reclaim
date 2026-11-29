@@ -16,8 +16,10 @@
  *
  * A search is an ::hr_mcts object plus an array of ::hr_mcts_node and,
  * optionally, a transposition table, see hr_mcts_set_table(). Searches are
- * independent of each other, so every thread can run its own with its own seed;
- * hexreclaim_parallel.h does that and adds up what they find.
+ * independent of each other, so every thread can run its own with its own seed.
+ * Several threads can also work on one search and grow one tree together, see
+ * hr_mcts_run_shared(). hexreclaim_parallel.h does both; this module starts no
+ * threads itself.
  *
  * After a move, hr_mcts_advance() turns a search into a search of the new
  * position and keeps what it already knows about it.
@@ -52,11 +54,45 @@ typedef struct {
     uint32_t visits;      /**< Iterations that passed through the node. */
     uint32_t wins;        /**< Those won by the player who moved into it. */
     uint32_t first_child; /**< Index of the first child. */
-    unsigned action : 11;   /**< Action leading to the node. */
-    unsigned children : 11; /**< Number of children; 0 if not expanded. */
-    unsigned proven : 2;    /**< 0, or 1 + the player proven to win. */
-    unsigned mark : 4;      /**< Used by hr_mcts_advance(); else 0. */
+    uint32_t info;        /**< The rest, in the parts listed below. */
 } hr_mcts_node;
+
+/**
+ * @name Parts of hr_mcts_node::info
+ *
+ * For internal use, like the members of a node. They share one word so that
+ * threads of a shared search can read and change them as one.
+ * @{
+ */
+/** @brief Bits 0 to 10: number of children; 0 if not expanded. */
+#define HR_MCTS_INFO_CHILDREN 0x000007FFu
+/** @brief Bits 11 and 12: 0, or 1 + the player proven to win. */
+#define HR_MCTS_INFO_PROVEN_SHIFT 11
+/** @brief Bit 13: a thread is giving the node its children. */
+#define HR_MCTS_INFO_BUSY 0x00002000u
+/** @brief Bits 16 to 26: action leading to the node. */
+#define HR_MCTS_INFO_ACTION_SHIFT 16
+/** @brief Bits 28 to 31: used by hr_mcts_advance(); else 0. */
+#define HR_MCTS_INFO_MARKS 0xF0000000u
+
+/** @brief Gets the number of children from hr_mcts_node::info. */
+static inline unsigned hr_mcts_info_children(uint32_t info)
+{
+    return info & HR_MCTS_INFO_CHILDREN;
+}
+
+/** @brief Gets 0, or 1 + the proven winner, from hr_mcts_node::info. */
+static inline unsigned hr_mcts_info_proven(uint32_t info)
+{
+    return (info >> HR_MCTS_INFO_PROVEN_SHIFT) & 3u;
+}
+
+/** @brief Gets the action from hr_mcts_node::info. */
+static inline hr_action hr_mcts_info_action(uint32_t info)
+{
+    return (hr_action)((info >> HR_MCTS_INFO_ACTION_SHIFT) & 0x7FFu);
+}
+/** @} */
 
 /**
  * @brief One slot of a transposition table.
@@ -96,7 +132,8 @@ typedef struct {
      * hr_pos_playout() or to a function of your own. The search calls it with
      * ::HR_PLAY_TO_DECIDED on a copy of a position whose winner is open, with
      * its own generator, and needs ::HR_P0 or ::HR_P1 back. Searches that run
-     * in different threads call it from those threads.
+     * in different threads call it from those threads, and the threads of a
+     * shared search call it at the same time.
      */
     hr_playout_fn playout;
 } hr_mcts;
@@ -211,6 +248,50 @@ hr_status hr_mcts_advance(hr_mcts *search, hr_action action);
  * @return The number of iterations run.
  */
 uint32_t hr_mcts_run(hr_mcts *search, uint32_t iterations);
+
+/**
+ * @brief Tells whether threads can share a search on this build.
+ *
+ * This needs atomic operations, which C99 does not have. The library uses those
+ * of GCC, Clang and compilers compatible with them, unless it is built with
+ * `HR_NO_BUILTINS`.
+ *
+ * @return `true` if hr_mcts_run_shared() runs iterations.
+ */
+bool hr_mcts_shared_supported(void);
+
+/**
+ * @brief Runs iterations of a search that other threads run at the same time.
+ *
+ * Several threads may call this function on one search at once; they grow one
+ * tree and use what the others find. Each thread needs a generator of its own,
+ * which is used instead of that of the search. While any of these calls is
+ * running, no other function of the library may use the search; when all have
+ * returned, the search is as usable as after hr_mcts_run(). The playout
+ * function is called by all the threads.
+ *
+ * An iteration counts as a visit as soon as it enters a node, before its result
+ * is known. To the other threads it looks like a loss until then (a virtual
+ * loss), which steers them to other moves. The threads only wait for each other
+ * in the atomic operations themselves: a thread that reaches a node which
+ * another is just expanding plays out its game from there.
+ *
+ * Stops early once the root is proven. With one thread the result is that of
+ * hr_mcts_run() with the same generator; with several it depends on their
+ * timing.
+ *
+ * hr_parallel_tree_run() of hexreclaim_parallel.h calls this function from a
+ * number of threads. Call it directly to use threads of your own, for instance
+ * ones that search until a deadline.
+ *
+ * @param search     The search.
+ * @param rng        Generator of the calling thread.
+ * @param iterations Number of iterations for the calling thread to run.
+ * @return The number of iterations the call ran; always 0 if
+ *         hr_mcts_shared_supported() is `false`.
+ */
+uint32_t hr_mcts_run_shared(hr_mcts *search, hr_rng *rng,
+                            uint32_t iterations);
 
 /**
  * @brief Gets the move the search recommends.

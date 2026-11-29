@@ -12,9 +12,15 @@
  * calling thread does a share of the work. If the system refuses to start a
  * thread, the calling thread does its work instead.
  *
- * The tree search is parallelized at the root: independent searches of one
- * position, each with its own seed, node array and table, run side by side, and
- * their statistics of the root moves are added up.
+ * The tree search can be parallelized in two ways:
+ *
+ * - **Tree parallelization**, hr_parallel_tree_run(): the threads work on one
+ *   search and grow one tree, using one node array and table. It needs atomic
+ *   operations, see hr_mcts_shared_supported().
+ * - **Root parallelization**, hr_parallel_run(): independent searches of one
+ *   position, each with its own seed, node array and table, run side by side,
+ *   and their statistics of the root moves are added up. It needs memory for
+ *   every search, but its results can be repeated.
  */
 #ifndef HEXRECLAIM_PARALLEL_H
 #define HEXRECLAIM_PARALLEL_H
@@ -50,6 +56,34 @@ extern "C" {
 hr_status hr_parallel_playouts(const hr_board *board, const hr_pos *pos,
                                uint64_t count, unsigned threads, uint64_t seed,
                                uint64_t wins[2]);
+
+/**
+ * @brief Runs one search on several threads, which grow one tree together.
+ *
+ * The iterations are dealt out to the threads in small groups, which call
+ * hr_mcts_run_shared() with generators seeded from that of the search. Before
+ * and after the call the search is used like any other, hr_mcts_advance()
+ * included. The playout function is called by all the threads at once.
+ *
+ * With one thread, or if hr_mcts_shared_supported() is `false`, this is
+ * hr_mcts_run() on the calling thread. With more, the result depends on the
+ * timing of the threads. Stops early once the root is proven.
+ *
+ * The threads are started anew by every call, which takes tens to hundreds of
+ * microseconds, so a call should have thousands of iterations to do. A program
+ * that searches in short steps, for instance until a deadline, can instead
+ * start its own threads once and call hr_mcts_run_shared() from them.
+ *
+ * @param search     The search.
+ * @param threads    Number of threads to use, including the calling one, from 1
+ *                   to ::HR_PARALLEL_MAX_THREADS.
+ * @param iterations Number of iterations, of all threads together.
+ * @retval HR_OK      Success.
+ * @retval HR_ERR_ARG @p search is NULL or @p threads is out of range; nothing
+ *                    is run.
+ */
+hr_status hr_parallel_tree_run(hr_mcts *search, unsigned threads,
+                               uint32_t iterations);
 
 /**
  * @brief Runs several searches of one position, one thread each.

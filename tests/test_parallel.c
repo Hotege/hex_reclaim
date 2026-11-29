@@ -2,9 +2,12 @@
  * @file test_parallel.c
  * @brief Tests of the parallel random games and searches.
  *
- * Threads must not change results: random games give the same counts with any
- * number of threads, and searches run side by side do what they do alone. Run
- * under ThreadSanitizer to look for data races.
+ * Threads must not change results where that is promised: random games give the
+ * same counts with any number of threads, searches run side by side do what
+ * they do alone, and one thread grows the tree that hr_mcts_run() grows. What
+ * several threads grow together depends on their timing; it is checked for
+ * consistency, and its proofs against the solver. Run under ThreadSanitizer to
+ * look for data races.
  */
 #include "hexreclaim_parallel.h"
 #include "hexreclaim_solve.h"
@@ -29,6 +32,31 @@ static long checks = 0;
             exit(1);                                                         \
         }                                                                    \
     } while (0)
+
+/**
+ * @brief Gets the winner with best play from the library's solver, as the tree
+ *        checks ask for it.
+ *
+ * @param b A board of radius 2 or less.
+ * @param p The position.
+ * @return The winner, 0 or 1.
+ */
+static int solve(const hr_board *b, const hr_pos *p)
+{
+    static hr_solver solver;
+    static hr_solver_entry memory[1u << 20];
+    static int radius;
+
+    if (radius != b->radius) {
+        CHECK(hr_solver_init(&solver, b, memory, 1u << 20) == HR_OK);
+        radius = b->radius;
+    }
+    hr_player winner;
+    CHECK(hr_solver_winner(&solver, p, &winner, NULL) == HR_OK);
+    return (int)winner;
+}
+
+#include "tree_check.h"
 
 /** @brief Number of searches used by the tests. */
 #define SEARCHES 8
@@ -333,8 +361,8 @@ static void test_ranking(void)
     /* A move of P0 that one search has proven to lose, however popular. */
     hr_mcts_node *lost = &s[0].nodes[s[0].nodes[0].first_child];
     lost->visits = lost->wins = 1000000;
-    lost->proven = 1 + HR_P1;
-    hr_action avoid = (hr_action)lost->action;
+    lost->info |= (1u + HR_P1) << HR_MCTS_INFO_PROVEN_SHIFT;
+    hr_action avoid = action_of(lost);
     hr_mcts_move best = hr_parallel_best(s, 2);
     CHECK(best.action != avoid && best.proven == HR_NOBODY);
     check_sums(s, 2);
@@ -342,8 +370,8 @@ static void test_ranking(void)
     /* A proven win comes first, however rarely it was visited. */
     hr_mcts_node *won = &s[1].nodes[s[1].nodes[0].first_child + 1];
     won->visits = won->wins = 1;
-    won->proven = 1 + HR_P0;
-    hr_action take = (hr_action)won->action;
+    won->info |= (1u + HR_P0) << HR_MCTS_INFO_PROVEN_SHIFT;
+    hr_action take = action_of(won);
     best = hr_parallel_best(s, 2);
     CHECK(best.action == take && best.proven == HR_P0);
     check_sums(s, 2);
@@ -351,8 +379,8 @@ static void test_ranking(void)
     /* Sums stop at the largest count. */
     for (int i = 0; i < 2; i++) {
         hr_mcts_node *child = &s[i].nodes[s[i].nodes[0].first_child];
-        for (unsigned k = 0; k < s[i].nodes[0].children; k++)
-            if (child[k].action == avoid)
+        for (unsigned k = 0; k < children_of(&s[i].nodes[0]); k++)
+            if (action_of(&child[k]) == avoid)
                 child[k].visits = child[k].wins = UINT32_MAX - 5;
     }
     hr_mcts_move all[HR_MAX_MOVES];
@@ -405,6 +433,214 @@ static void test_arguments(void)
     CHECK(hr_parallel_best(many, HR_PARALLEL_MAX_THREADS).visits > 0);
 }
 
+/** @brief Tests rejected arguments of hr_parallel_tree_run(). */
+static void test_tree_arguments(void)
+{
+    static hr_mcts s;
+    hr_mcts before;
+    hr_board b;
+    hr_pos p;
+    CHECK(hr_board_init(&b, 2) == HR_OK);
+    CHECK(hr_pos_init(&p, &b, 3) == HR_OK);
+    CHECK(hr_mcts_init(&s, &b, &p, nodes[0], NODES, 1) == HR_OK);
+
+    memcpy(&before, &s, sizeof s);
+    CHECK(hr_parallel_tree_run(NULL, 2, 10) == HR_ERR_ARG);
+    CHECK(hr_parallel_tree_run(&s, 0, 10) == HR_ERR_ARG);
+    CHECK(hr_parallel_tree_run(&s, HR_PARALLEL_MAX_THREADS + 1, 10) ==
+          HR_ERR_ARG);
+    CHECK(memcmp(&s, &before, sizeof s) == 0);
+
+    CHECK(hr_parallel_tree_run(&s, 2, 0) == HR_OK);
+    CHECK(hr_mcts_iterations(&s) == 0);
+    /* The next run must not repeat the random numbers of the threads. */
+    uint64_t state = s.rng.state;
+    CHECK(hr_parallel_tree_run(&s, 2, 100) == HR_OK);
+    CHECK(s.rng.state != state);
+    CHECK(hr_mcts_init(&s, &b, &p, nodes[0], NODES, 1) == HR_OK);
+
+    /* As many threads as allowed, and fewer iterations than threads. */
+    CHECK(hr_parallel_tree_run(&s, HR_PARALLEL_MAX_THREADS, 10000) == HR_OK);
+    CHECK(hr_mcts_iterations(&s) == 10000);
+    CHECK(hr_parallel_tree_run(&s, 8, 3) == HR_OK);
+    CHECK(hr_mcts_iterations(&s) == 10003);
+    threaded = 1;
+    check_tree(&s, &p, 0, 0);
+    threaded = 0;
+}
+
+/** @brief Tests that one thread grows the tree that hr_mcts_run() grows. */
+static void test_tree_one_thread(void)
+{
+    static const int sizes[][2] = {{2, 3}, {3, 6}, {5, 12}};
+    static hr_mcts s, alone;
+    hr_rng rng;
+    hr_rng_seed(&rng, 4);
+
+    for (int round = 0; round < 12; round++) {
+        hr_board b;
+        hr_pos p;
+        int k = round % 3;
+        CHECK(hr_board_init(&b, sizes[k][0]) == HR_OK);
+        random_position(&b, &p, sizes[k][1], (int)hr_rng_below(&rng, 8), &rng);
+        start(&s, 1, &b, &p, 1);
+        start(&alone, 1, &b, &p, 0);
+        if (round % 2) {
+            CHECK(hr_mcts_set_table(&s, tables[0], ENTRIES) == HR_OK);
+            CHECK(hr_mcts_set_table(&alone, alone_tables[0], ENTRIES) ==
+                  HR_OK);
+        }
+        for (int run = 0; run < 3; run++) {
+            uint32_t iterations = hr_rng_below(&rng, 4000);
+            CHECK(hr_parallel_tree_run(&s, 1, iterations) == HR_OK);
+            hr_mcts_run(&alone, iterations);
+            CHECK(s.used == alone.used && s.rng.state == alone.rng.state);
+            CHECK(memcmp(nodes[0], alone_nodes[0],
+                         s.used * sizeof nodes[0][0]) == 0);
+        }
+    }
+}
+
+/**
+ * @brief Plays games with a search that several threads share, and checks the
+ *        tree or graph after every run and every move.
+ */
+static void test_tree_games(void)
+{
+    static const int sizes[][2] = {{1, 2}, {2, 3}, {3, 6}, {4, 6}, {5, 12},
+                                   {8, 255}};
+    static const unsigned threads[] = {2, 3, 4, 8, 64};
+    static const size_t capacities[] = {0, 1, 7, 64, ENTRIES};
+    static hr_mcts s;
+    hr_rng rng;
+    long runs = 0, shared = 0;
+    hr_rng_seed(&rng, 5);
+
+    for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        hr_board b;
+        CHECK(hr_board_init(&b, sizes[k][0]) == HR_OK);
+        for (int round = 0; round < 20; round++) {
+            size_t table = capacities[round % 5];
+            unsigned count = threads[(round / 2 + (int)k) % 5];
+            /* Large node arrays, and ones that run out. */
+            size_t size = round % 4 < 2 ? NODES
+                                        : 4 * (size_t)HR_MAX_MOVES + 1;
+            int full = 0;
+            hr_pos p;
+            random_position(&b, &p, sizes[k][1],
+                            (int)hr_rng_below(&rng, 10), &rng);
+            CHECK(hr_mcts_init(&s, &b, &p, nodes[0], size, k * 100 + round) ==
+                  HR_OK);
+            if (table != 0)
+                CHECK(hr_mcts_set_table(&s, tables[0], table) == HR_OK);
+
+            for (int ply = 0; ply < 10; ply++) {
+                uint32_t budget = hr_rng_below(&rng, ply % 3 ? 2000 : 12000);
+                uint32_t before = hr_mcts_iterations(&s);
+                CHECK(hr_parallel_tree_run(&s, count, budget) == HR_OK);
+                if (hr_mcts_proven(&s) == HR_NOBODY)
+                    CHECK(hr_mcts_iterations(&s) == before + budget);
+                else
+                    CHECK(hr_mcts_iterations(&s) <= before + budget);
+                CHECK(s.used <= s.capacity);
+                full |= s.used + HR_MAX_MOVES > s.capacity;
+                runs++;
+
+                threaded = 1;
+                advanced = ply > 0 ? 2 : 0;
+                if (table != 0)
+                    shared += check_graph(&s, &s.root, full, 0, 0);
+                else
+                    check_tree(&s, &s.root, full, 0);
+
+                hr_action a = hr_mcts_best(&s).action;
+                hr_pos next = s.root;
+                if (hr_rng_below(&rng, 2))
+                    CHECK(hr_pos_random_action(&b, &next, &rng, &a));
+                next = s.root;
+                CHECK(hr_pos_apply(&b, &next, a) == HR_OK);
+                if (hr_pos_is_over(&next))
+                    break;
+                CHECK(hr_mcts_advance(&s, a) == HR_OK);
+                full |= s.used + HR_MAX_MOVES > s.capacity;
+                advanced = 1;
+                if (table != 0)
+                    check_graph(&s, &s.root, full, 0, 0);
+                else
+                    check_tree(&s, &s.root, full, 0);
+            }
+            threaded = advanced = 0;
+        }
+    }
+    printf("%ld runs of shared searches are consistent, with %ld shared "
+           "blocks of moves\n", runs, shared);
+    CHECK(runs > 500 && shared > 1000);
+}
+
+/** @brief Compares what threads prove together with the solver. */
+static void test_tree_proofs(void)
+{
+    static const size_t capacities[] = {0, ENTRIES, 5};
+    static hr_mcts s;
+    hr_rng rng;
+    int won = 0, lost = 0;
+    hr_rng_seed(&rng, 6);
+
+    for (int radius = 1; radius <= 2; radius++) {
+        hr_board b;
+        CHECK(hr_board_init(&b, radius) == HR_OK);
+        for (int m = 1; m <= (radius == 1 ? 7 : 3); m++) {
+            for (int round = 0; round < (radius == 1 ? 60 : 80); round++) {
+                size_t table = capacities[round % 3];
+                unsigned count = 2 + (unsigned)round % 7;
+                hr_pos p;
+                random_position(&b, &p, m,
+                                radius == 1
+                                    ? (int)hr_rng_below(&rng, 6)
+                                    : 14 + (int)hr_rng_below(&rng, 20),
+                                &rng);
+                if (hr_pos_decided(&p) != HR_NOBODY ||
+                    (radius == 2 && p.empty_count > 9))
+                    continue;
+                /* All the node arrays of the tests as one. */
+                CHECK(hr_mcts_init(&s, &b, &p, &nodes[0][0],
+                                   (size_t)SEARCHES * NODES,
+                                   (uint64_t)round) == HR_OK);
+                if (table != 0)
+                    CHECK(hr_mcts_set_table(&s, tables[0], table) == HR_OK);
+                /* In portions, so that a failure cannot go on for ever. */
+                for (int i = 0; i < 40 && hr_mcts_proven(&s) == HR_NOBODY; i++)
+                    CHECK(hr_parallel_tree_run(&s, count, i == 0 ? 100
+                                                                 : 100000) ==
+                          HR_OK);
+
+                int truth = solve(&b, &p);
+                CHECK(hr_mcts_proven(&s) == (hr_player)truth);
+                int full = s.used + HR_MAX_MOVES > s.capacity;
+                threaded = 1;
+                if (table != 0)
+                    check_graph(&s, &p, full, 1, 0);
+                else
+                    check_tree(&s, &p, full, 1);
+                threaded = 0;
+
+                if (truth == p.turn) {
+                    hr_pos next = p;
+                    CHECK(hr_pos_apply(&b, &next, hr_mcts_best(&s).action) ==
+                          HR_OK);
+                    CHECK(solve(&b, &next) == truth);
+                    won++;
+                } else {
+                    lost++;
+                }
+            }
+        }
+    }
+    printf("shared searches proved %d won and %d lost positions, all as the "
+           "solver\n", won, lost);
+    CHECK(won > 60 && lost > 30);
+}
+
 /**
  * @brief Runs all tests.
  *
@@ -417,6 +653,10 @@ int main(void)
     test_search();
     test_proofs();
     test_ranking();
+    test_tree_arguments();
+    test_tree_one_thread();
+    test_tree_games();
+    test_tree_proofs();
     printf("All parallel tests passed (%ld checks)\n", checks);
     return 0;
 }

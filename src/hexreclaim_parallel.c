@@ -17,6 +17,9 @@
 /** @brief Iterations of a search between two looks at the other searches. */
 #define BATCH 256
 
+/** @brief Iterations a thread of a shared search takes on at a time. */
+#define PORTION 64
+
 /* ================================================================= Threads */
 
 /**
@@ -129,7 +132,68 @@ hr_status hr_parallel_playouts(const hr_board *board, const hr_pos *pos,
     return HR_OK;
 }
 
-/* ================================================================== Search */
+/* =========================================================== Shared tree */
+
+/** @brief What the threads of one hr_parallel_tree_run() share. */
+typedef struct {
+    pthread_mutex_t lock; /**< Protects @ref left. */
+    uint32_t left;        /**< Iterations that no thread has taken on yet. */
+    hr_mcts *search;      /**< The search. */
+} tree_job;
+
+/** @brief The part of one thread. */
+typedef struct {
+    tree_job *job; /**< The shared state. */
+    hr_rng rng;    /**< Generator of the thread. */
+} tree_worker;
+
+/**
+ * @brief Runs portions of the iterations of a shared search until none is left
+ *        or the search cannot go on.
+ *
+ * @param arg The ::tree_worker.
+ * @return NULL.
+ */
+static void *grow_tree(void *arg)
+{
+    tree_worker *w = arg;
+    tree_job *job = w->job;
+
+    for (;;) {
+        pthread_mutex_lock(&job->lock);
+        uint32_t portion = job->left < PORTION ? job->left : PORTION;
+        job->left -= portion;
+        pthread_mutex_unlock(&job->lock);
+        /* Fewer iterations: proven, or the visit count is full. */
+        if (portion == 0 ||
+            hr_mcts_run_shared(job->search, &w->rng, portion) < portion)
+            return NULL;
+    }
+}
+
+hr_status hr_parallel_tree_run(hr_mcts *search, unsigned threads,
+                               uint32_t iterations)
+{
+    if (search == NULL || threads < 1 || threads > HR_PARALLEL_MAX_THREADS)
+        return HR_ERR_ARG;
+    if (threads == 1 || !hr_mcts_shared_supported()) {
+        hr_mcts_run(search, iterations);
+        return HR_OK;
+    }
+
+    tree_job job = {PTHREAD_MUTEX_INITIALIZER, iterations, search};
+    tree_worker workers[HR_PARALLEL_MAX_THREADS];
+    for (unsigned i = 0; i < threads; i++) {
+        workers[i].job = &job;
+        hr_rng_seed(&workers[i].rng, hr_rng_next(&search->rng));
+    }
+
+    run_threads(grow_tree, workers, sizeof workers[0], threads);
+    pthread_mutex_destroy(&job.lock);
+    return HR_OK;
+}
+
+/* ======================================================= Separate searches */
 
 /** @brief What the threads of one hr_parallel_run() share. */
 typedef struct {

@@ -5,7 +5,8 @@
  * Proven results are compared with an exhaustive solver that shares only the
  * rules with the search: it tries every action code with hr_pos_apply() and
  * plays each line to the very end of the game. Searches are tested with and
- * without a transposition table, and after hr_mcts_advance().
+ * without a transposition table, and after hr_mcts_advance(). The shared
+ * search is tested here with one thread, and with several in test_parallel.c.
  */
 #include "hexreclaim_mcts.h"
 
@@ -127,319 +128,7 @@ static int solve(const hr_board *b, const hr_pos *p)
     return winner;
 }
 
-/* ============================================================ Tree checks */
-
-/**
- * @brief Non-zero while checking a search that has been advanced.
- *
- * Its root may have been visited before it was expanded. With a table, the
- * statistics of shared moves may stem from nodes that have been discarded, so
- * they no longer add up to the visits of the nodes that are left.
- */
-static int advanced = 0;
-
-/**
- * @brief Checks a subtree for consistency.
- *
- * Verifies the children, the visit and win counts, which both must add up from
- * the children, and the proofs.
- *
- * @param s The search.
- * @param index Index of the subtree's root node.
- * @param p Position of that node.
- * @param full Non-zero if the node array may have run out.
- * @param exact Non-zero to compare every proof with the solver.
- */
-static void check_node(const hr_mcts *s, uint32_t index, const hr_pos *p,
-                       int full, int exact)
-{
-    CHECK(index < s->used);
-    const hr_mcts_node *node = &s->nodes[index];
-    int mover = p->turn;
-    hr_player decided = hr_pos_decided(p);
-
-    CHECK(node->wins <= node->visits);
-    CHECK(node->proven <= 2);
-    if (exact && node->proven != 0)
-        CHECK(solve(&s->board, p) == (int)node->proven - 1);
-
-    if (node->children == 0) {
-        if (node->proven != 0)
-            CHECK(decided == (hr_player)(node->proven - 1));
-        else if (node->visits > 0)
-            CHECK(decided == HR_NOBODY);
-        if (node->proven == 0 && !full)
-            CHECK(node->visits <= 1); /* the second visit expands */
-        return;
-    }
-
-    hr_action listed[HR_MAX_MOVES];
-    char seen[HR_ACTION_LIMIT] = {0};
-    size_t count = hr_pos_actions(&s->board, p, listed, HR_MAX_MOVES);
-    CHECK(node->children == count);
-    for (size_t i = 0; i < count; i++)
-        seen[listed[i]] = 1;
-
-    long visits = 0, wins = 0;
-    int any_win = 0, all_lost = 1;
-    for (size_t i = 0; i < count; i++) {
-        uint32_t c = node->first_child + (uint32_t)i;
-        const hr_mcts_node *child = &s->nodes[c];
-        hr_pos next = *p;
-
-        CHECK(seen[child->action] == 1); /* each action exactly once */
-        seen[child->action] = 2;
-        CHECK(hr_pos_apply(&s->board, &next, (hr_action)child->action) ==
-              HR_OK);
-        visits += child->visits;
-        wins += (long)child->visits - (long)child->wins;
-        any_win |= child->proven == 1u + (unsigned)mover;
-        all_lost &= child->proven == 2u - (unsigned)mover;
-        check_node(s, c, &next, full, exact);
-    }
-
-    /* Iterations that ended at this node, before it was expanded. */
-    long own = (long)node->visits - visits;
-    if (index == 0)
-        CHECK(own == 0 || (advanced && (own == 1 || (full && own > 0))));
-    else if (full)
-        CHECK(own >= 1);
-    else
-        CHECK(own == 1);
-    CHECK((long)node->wins - wins >= 0 && (long)node->wins - wins <= own);
-
-    if (decided != HR_NOBODY) {
-        /* Only the root is expanded although its winner is certain. */
-        CHECK(index == 0 && node->proven == 1u + (unsigned)decided);
-    } else if (node->proven == 1u + (unsigned)mover) {
-        CHECK(any_win);
-    } else if (node->proven != 0) {
-        CHECK(all_lost);
-    } else {
-        CHECK(!any_win && !all_lost);
-    }
-}
-
-/** @brief What check_graph() collects about one block of children. */
-typedef struct {
-    hr_pos pos;      /**< Position whose moves the block holds. */
-    uint32_t first;  /**< Index of the first node of the block. */
-    uint32_t count;  /**< Number of nodes in the block. */
-    long in_visits;  /**< Visits of the nodes that point to the block. */
-    long in_wins;    /**< Wins of these nodes. */
-    long at_least;   /**< Iterations that must have gone on into the block. */
-} block_info;
-
-/** @brief State of one check_graph(). */
-typedef struct {
-    const hr_mcts *s;   /**< The search. */
-    uint32_t *block_of; /**< Per node index: 1 + number of the block there. */
-    block_info *blocks; /**< Blocks found. */
-    size_t used;        /**< Number of blocks found. */
-    long shared;        /**< Nodes found pointing to an already known block. */
-    int full;           /**< As for check_node(). */
-    int exact;          /**< As for check_node(). */
-} graph;
-
-/**
- * @brief Checks one node of a search with a table, and what lies below it.
- *
- * Blocks of children reached before are not walked again.
- *
- * @param g Collected state.
- * @param index Index of the node.
- * @param p Position of the node.
- */
-static void walk(graph *g, uint32_t index, const hr_pos *p)
-{
-    const hr_mcts *s = g->s;
-    CHECK(index < s->used);
-    const hr_mcts_node *node = &s->nodes[index];
-    int mover = p->turn;
-    hr_player decided = hr_pos_decided(p);
-
-    CHECK(node->wins <= node->visits);
-    CHECK(node->proven <= 2);
-    if (g->exact && node->proven != 0)
-        CHECK(solve(&s->board, p) == (int)node->proven - 1);
-
-    if (node->children == 0) {
-        if (node->proven != 0)
-            CHECK(decided == (hr_player)(node->proven - 1));
-        else if (node->visits > 0)
-            CHECK(decided == HR_NOBODY);
-        if (node->proven == 0 && !g->full)
-            CHECK(node->visits <= 1);
-        return;
-    }
-    CHECK(index == 0 || decided == HR_NOBODY);
-
-    hr_action listed[HR_MAX_MOVES];
-    char seen[HR_ACTION_LIMIT] = {0};
-    size_t count = hr_pos_actions(&s->board, p, listed, HR_MAX_MOVES);
-    CHECK(node->children == count);
-    for (size_t i = 0; i < count; i++)
-        seen[listed[i]] = 1;
-
-    int any_win = 0, all_lost = 1;
-    for (size_t i = 0; i < count; i++) {
-        const hr_mcts_node *child = &s->nodes[node->first_child + i];
-        CHECK(seen[child->action] == 1); /* each action exactly once */
-        seen[child->action] = 2;
-        any_win |= child->proven == 1u + (unsigned)mover;
-        all_lost &= child->proven == 2u - (unsigned)mover;
-    }
-    /* An unproven node may not yet know what others proved about the block. */
-    if (decided != HR_NOBODY)
-        CHECK(node->proven == 1u + (unsigned)decided);
-    else if (node->proven == 1u + (unsigned)mover)
-        CHECK(any_win);
-    else if (node->proven != 0)
-        CHECK(all_lost);
-
-    if (g->block_of[node->first_child] == 0) {
-        block_info *k = &g->blocks[g->used];
-        memset(k, 0, sizeof *k);
-        k->pos = *p;
-        k->first = node->first_child;
-        k->count = node->children;
-        g->block_of[node->first_child] = (uint32_t)++g->used;
-        for (size_t i = 0; i < count; i++) {
-            uint32_t c = node->first_child + (uint32_t)i;
-            hr_pos next = *p;
-            CHECK(hr_pos_apply(&s->board, &next,
-                               (hr_action)s->nodes[c].action) == HR_OK);
-            walk(g, c, &next);
-        }
-    } else {
-        g->shared++;
-    }
-
-    block_info *k = &g->blocks[g->block_of[node->first_child] - 1];
-    /* Only equal positions share children. */
-    CHECK(memcmp(&k->pos, p, sizeof *p) == 0);
-    CHECK(k->count == node->children);
-    k->in_visits += node->visits;
-    k->in_wins += node->wins;
-    /* At most one visit of an unproven node ends there. */
-    if (node->proven == 0 && node->visits > 0)
-        k->at_least += (long)node->visits - 1;
-}
-
-/**
- * @brief Orders blocks by position.
- *
- * @param a One ::block_info.
- * @param b The other.
- * @return Negative, zero or positive, as qsort() expects.
- */
-static int by_position(const void *a, const void *b)
-{
-    return memcmp(&((const block_info *)a)->pos,
-                  &((const block_info *)b)->pos, sizeof(hr_pos));
-}
-
-/** @brief Blocks that check_graph() found in the table. */
-static long known;
-
-/** @brief Compares two hashes for qsort() and bsearch(). */
-static int by_key(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-
-/**
- * @brief Checks the graph of a search with a transposition table.
- *
- * Verifies what check_node() verifies, as far as it holds when positions are
- * shared, and that only equal positions share children.
- *
- * @param s The search.
- * @param p Position searched.
- * @param full Non-zero if the node array may have run out.
- * @param exact Non-zero to compare every proof with the solver.
- * @param unique Non-zero if the table cannot have run out of slots, so that no
- *               position may have two blocks of children.
- * @return Number of nodes that share the children of another node.
- */
-static long check_graph(const hr_mcts *s, const hr_pos *p, int full,
-                        int exact, int unique)
-{
-    graph g = {s, NULL, NULL, 0, 0, full, exact};
-    g.block_of = calloc(s->used, sizeof *g.block_of);
-    g.blocks = malloc(s->used * sizeof *g.blocks);
-    CHECK(g.block_of != NULL && g.blocks != NULL);
-    walk(&g, 0, p);
-
-    for (size_t i = 0; i < g.used; i++) {
-        const block_info *k = &g.blocks[i];
-        long visits = 0, wins = 0; /* wins of who moved into the position */
-        for (uint32_t c = k->first; c < k->first + k->count; c++) {
-            visits += s->nodes[c].visits;
-            wins += (long)s->nodes[c].visits - (long)s->nodes[c].wins;
-        }
-        if (!full)
-            CHECK(visits >= k->at_least);
-        if (advanced)
-            continue;
-        CHECK(visits <= k->in_visits);
-        CHECK(wins <= k->in_wins && k->in_wins - wins <= k->in_visits - visits);
-        if (k->first == s->nodes[0].first_child)
-            CHECK(visits == (long)s->nodes[0].visits);
-    }
-
-    /* The table leads only to the block of the position it names. */
-    for (uint32_t i = 0; i < s->table_size; i++) {
-        const hr_mcts_entry *e = &s->table[i];
-        if (e->first_child == 0)
-            continue;
-        CHECK(e->first_child < s->used && g.block_of[e->first_child] != 0);
-        const block_info *k = &g.blocks[g.block_of[e->first_child] - 1];
-        CHECK(e->key == hr_pos_hash(&k->pos) && e->children == k->count);
-    }
-
-    /*
-     * With room to spare, the table knows every expanded position. The root's
-     * may be missing, as no line of play leads back to it.
-     */
-    if (s->table_size / 16 >= g.used && g.used > 0) {
-        uint64_t *keys = malloc(s->table_size * sizeof *keys);
-        CHECK(keys != NULL);
-        size_t stored = 0;
-        for (uint32_t i = 0; i < s->table_size; i++)
-            if (s->table[i].first_child != 0)
-                keys[stored++] = s->table[i].key;
-        qsort(keys, stored, sizeof *keys, by_key);
-        for (size_t i = 0; i < g.used; i++) {
-            if (g.blocks[i].first == s->nodes[0].first_child && advanced != 1)
-                continue;
-            uint64_t key = hr_pos_hash(&g.blocks[i].pos);
-            CHECK(bsearch(&key, keys, stored, sizeof *keys, by_key) != NULL);
-            known++;
-        }
-        free(keys);
-    }
-
-    if (unique && !full) {
-        qsort(g.blocks, g.used, sizeof *g.blocks, by_position);
-        for (size_t i = 1; i < g.used; i++)
-            CHECK(by_position(&g.blocks[i - 1], &g.blocks[i]) != 0);
-    }
-
-    /* Every node is in use, and none is left marked. */
-    size_t reached = 1;
-    for (size_t i = 0; i < g.used; i++)
-        reached += g.blocks[i].count;
-    if (advanced == 1)
-        CHECK(reached == s->used);
-    for (uint32_t i = 0; i < s->used; i++)
-        CHECK(s->nodes[i].mark == 0);
-
-    free(g.block_of);
-    free(g.blocks);
-    return g.shared;
-}
+#include "tree_check.h"
 
 /**
  * @brief Plays random moves from the start.
@@ -490,12 +179,12 @@ typedef struct {
 static void compare_below(comparison *c, const hr_mcts_node *old_node,
                           const hr_mcts_node *new_node)
 {
-    CHECK(old_node->children == new_node->children);
-    if (old_node->children == 0)
+    CHECK(children_of(old_node) == children_of(new_node));
+    if (children_of(old_node) == 0)
         return;
 
     uint32_t from = old_node->first_child, to = new_node->first_child;
-    CHECK(to > 0 && to + new_node->children <= c->after->used);
+    CHECK(to > 0 && to + children_of(new_node) <= c->after->used);
     if (c->moved[from] != 0 || c->origin[to] != 0) {
         CHECK(c->moved[from] == to && c->origin[to] == from);
         c->shared++;
@@ -503,13 +192,13 @@ static void compare_below(comparison *c, const hr_mcts_node *old_node,
     }
     c->moved[from] = to;
     c->origin[to] = from;
-    c->nodes += old_node->children;
+    c->nodes += children_of(old_node);
 
-    for (unsigned i = 0; i < old_node->children; i++) {
+    for (unsigned i = 0; i < children_of(old_node); i++) {
         const hr_mcts_node *a = &c->before[from + i];
         const hr_mcts_node *b = &c->after->nodes[to + i];
-        CHECK(a->action == b->action && a->visits == b->visits &&
-              a->wins == b->wins && a->proven == b->proven);
+        CHECK(action_of(a) == action_of(b) && a->visits == b->visits &&
+              a->wins == b->wins && proof_in(a) == proof_in(b));
         compare_below(c, a, b);
     }
 }
@@ -532,10 +221,10 @@ static void advance_and_compare(hr_mcts *s, hr_action a, long *shared)
 
     /* The child of the old root that leads to the same position. */
     const hr_mcts_node *child = NULL;
-    for (unsigned i = 0; i < before[0].children; i++) {
+    for (unsigned i = 0; i < children_of(&before[0]); i++) {
         const hr_mcts_node *c = &before[before[0].first_child + i];
         hr_pos p = s->root;
-        CHECK(hr_pos_apply(&s->board, &p, (hr_action)c->action) == HR_OK);
+        CHECK(hr_pos_apply(&s->board, &p, action_of(c)) == HR_OK);
         if (memcmp(&p, &next, sizeof p) == 0) {
             CHECK(child == NULL);
             child = c;
@@ -546,17 +235,17 @@ static void advance_and_compare(hr_mcts *s, hr_action a, long *shared)
     CHECK(hr_mcts_advance(s, a) == HR_OK);
     CHECK(memcmp(&s->root, &next, sizeof next) == 0);
     const hr_mcts_node *root = &s->nodes[0];
-    CHECK(s->used <= s->capacity && root->children > 0);
+    CHECK(s->used <= s->capacity && children_of(root) > 0);
     CHECK(root->visits == child->visits && root->wins == child->wins);
     CHECK(hr_mcts_iterations(s) == child->visits);
-    if (child->proven != 0)
-        CHECK(root->proven == child->proven);
+    if (proof_in(child) != 0)
+        CHECK(proof_in(root) == proof_in(child));
 
-    if (child->children == 0) {
+    if (children_of(child) == 0) {
         /* Nothing was below: the root was expanded, or shares a block. */
         if (s->table_size == 0) {
-            CHECK(s->used == 1u + root->children);
-            for (unsigned i = 0; i < root->children; i++)
+            CHECK(s->used == 1u + children_of(root));
+            for (unsigned i = 0; i < children_of(root); i++)
                 CHECK(s->nodes[1 + i].visits == 0);
         }
         return;
@@ -667,7 +356,7 @@ static void test_advance_arguments(void)
     CHECK(memcmp(&s, &before, sizeof s) == 0);
     CHECK(hr_mcts_init(&s, &b, &p, arena, 22, 1) == HR_OK);
     CHECK(hr_mcts_advance(&s, hr_action_place(9)) == HR_OK);
-    CHECK(s.used == 22 && s.nodes[0].children == 21);
+    CHECK(s.used == 22 && children_of(&s.nodes[0]) == 21);
     CHECK(hr_mcts_run(&s, 100) == 100);
 }
 
@@ -1090,6 +779,128 @@ static void test_playout_choice(void)
     check_node(&x, 0, &p, 0, 0);
 }
 
+/**
+ * @brief Checks that two searches have grown the same tree and table.
+ *
+ * @param x One search.
+ * @param y The other.
+ */
+static void check_same_tree(const hr_mcts *x, const hr_mcts *y)
+{
+    CHECK(x->used == y->used);
+    CHECK(memcmp(x->nodes, y->nodes, x->used * sizeof *x->nodes) == 0);
+    CHECK(x->table_size == y->table_size);
+    for (uint32_t i = 0; i < x->table_size; i++) {
+        CHECK(x->table[i].first_child == y->table[i].first_child);
+        if (x->table[i].first_child != 0)
+            CHECK(x->table[i].key == y->table[i].key &&
+                  x->table[i].children == y->table[i].children);
+    }
+}
+
+/** @brief Tests that one thread sharing a search does what a search does. */
+static void test_shared_one_thread(void)
+{
+    static const int sizes[][2] = {{1, 2}, {2, 3}, {3, 6}, {4, 6}, {5, 12},
+                                   {8, 255}};
+    static const size_t capacities[] = {0, 1, 64, ENTRIES};
+    static hr_mcts_node second[ARENA];
+    static hr_mcts_entry other[ENTRIES];
+    hr_rng rng;
+    long runs = 0;
+    hr_rng_seed(&rng, 11);
+
+    if (!hr_mcts_shared_supported()) {
+        hr_board b;
+        hr_pos p;
+        hr_mcts s, before;
+        hr_rng own = rng;
+        CHECK(hr_board_init(&b, 2) == HR_OK);
+        CHECK(hr_pos_init(&p, &b, 3) == HR_OK);
+        CHECK(hr_mcts_init(&s, &b, &p, arena, 4096, 1) == HR_OK);
+        memcpy(&before, &s, sizeof s);
+        CHECK(hr_mcts_run_shared(&s, &own, 100) == 0);
+        CHECK(memcmp(&s, &before, sizeof s) == 0 && own.state == rng.state);
+        printf("threads cannot share a search on this build\n");
+        return;
+    }
+
+    for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        hr_board b;
+        CHECK(hr_board_init(&b, sizes[k][0]) == HR_OK);
+        for (int round = 0; round < 8; round++) {
+            size_t table = capacities[round % 4];
+            size_t nodes = round < 4 ? ARENA : 4 * (size_t)HR_MAX_MOVES + 1;
+            hr_pos p;
+            hr_mcts x, y;
+            random_position(&b, &p, sizes[k][1], (int)hr_rng_below(&rng, 12),
+                            &rng);
+            CHECK(hr_mcts_init(&x, &b, &p, arena, nodes, k + round) == HR_OK);
+            CHECK(hr_mcts_init(&y, &b, &p, second, nodes, k + round) ==
+                  HR_OK);
+            if (table != 0) {
+                CHECK(hr_mcts_set_table(&x, entries, table) == HR_OK);
+                CHECK(hr_mcts_set_table(&y, other, table) == HR_OK);
+            }
+
+            for (int ply = 0; ply < 12; ply++) {
+                uint32_t budget = hr_rng_below(&rng, 5000);
+                /* The generator given is used, not that of the search. */
+                uint64_t untouched = y.rng.state;
+                hr_rng own = y.rng;
+                CHECK(hr_mcts_run(&x, budget) ==
+                      hr_mcts_run_shared(&y, &own, budget));
+                CHECK(y.rng.state == untouched && own.state == x.rng.state);
+                y.rng = own;
+                check_same_tree(&x, &y);
+                runs++;
+                if (table == 0) {
+                    advanced = ply > 0 ? 2 : 0;
+                    check_tree(&y, &y.root, nodes != ARENA, 0);
+                    advanced = 0;
+                }
+
+                hr_action a;
+                if (!choose_move(&x, &rng, &a))
+                    break;
+                CHECK(hr_mcts_advance(&x, a) == HR_OK);
+                CHECK(hr_mcts_advance(&y, a) == HR_OK);
+                check_same_tree(&x, &y);
+            }
+        }
+    }
+    CHECK(runs > 200);
+
+    /* A full visit count stops both. */
+    hr_board b;
+    hr_pos p;
+    hr_mcts s;
+    CHECK(hr_board_init(&b, 3) == HR_OK);
+    CHECK(hr_pos_init(&p, &b, 4) == HR_OK);
+    for (int shared = 0; shared < 2; shared++) {
+        CHECK(hr_mcts_init(&s, &b, &p, arena, ARENA, 1) == HR_OK);
+        arena[0].visits = UINT32_MAX - 3;
+        hr_rng own = s.rng;
+        CHECK((shared ? hr_mcts_run_shared(&s, &own, 10)
+                      : hr_mcts_run(&s, 10)) == 3);
+        CHECK(hr_mcts_iterations(&s) == UINT32_MAX);
+        CHECK((shared ? hr_mcts_run_shared(&s, &own, 10)
+                      : hr_mcts_run(&s, 10)) == 0);
+        CHECK(hr_mcts_iterations(&s) == UINT32_MAX);
+    }
+
+    /* A proven root takes no iteration and no random number. */
+    CHECK(hr_board_init(&b, 1) == HR_OK);
+    CHECK(hr_pos_init(&p, &b, 2) == HR_OK);
+    CHECK(hr_mcts_init(&s, &b, &p, arena, ARENA, 1) == HR_OK);
+    hr_mcts_run(&s, UINT32_MAX);
+    CHECK(hr_mcts_proven(&s) != HR_NOBODY);
+    uint32_t iterations = hr_mcts_iterations(&s);
+    hr_rng own = rng;
+    CHECK(hr_mcts_run_shared(&s, &own, 10) == 0);
+    CHECK(own.state == rng.state && hr_mcts_iterations(&s) == iterations);
+}
+
 /** @brief Counters of the comparisons with the solver. */
 typedef struct {
     int won;  /**< Positions won by the player to move. */
@@ -1125,8 +936,7 @@ static void test_over_leaf(void)
         uint32_t target = 0;
         for (uint32_t i = 1; i <= n && target == 0; i++) {
             over = p;
-            CHECK(hr_pos_apply(&b, &over, (hr_action)arena[i].action) ==
-                  HR_OK);
+            CHECK(hr_pos_apply(&b, &over, action_of(&arena[i])) == HR_OK);
             if (hr_pos_is_over(&over))
                 target = i;
         }
@@ -1138,7 +948,9 @@ static void test_over_leaf(void)
         arena[0].visits = n;
         for (uint32_t i = 1; i <= n; i++) {
             arena[i].visits = 1;
-            arena[i].proven = i == target ? 0 : 1u + (unsigned)(p.turn ^ 1);
+            if (i != target)
+                arena[i].info |= (1u + (unsigned)(p.turn ^ 1))
+                                 << HR_MCTS_INFO_PROVEN_SHIFT;
         }
         hr_mcts_node untouched;
         memset(&arena[n + 1], 0x5A, sizeof untouched);
@@ -1147,8 +959,8 @@ static void test_over_leaf(void)
         CHECK(hr_mcts_run(&s, 1) == 1);
         CHECK(s.used == n + 1);
         CHECK(arena[target].visits == 2);
-        CHECK(arena[target].children == 0);
-        CHECK(arena[target].proven ==
+        CHECK(children_of(&arena[target]) == 0);
+        CHECK(proof_in(&arena[target]) ==
               1u + (unsigned)hr_pos_decided(&over));
         CHECK(memcmp(&arena[n + 1], &untouched, sizeof untouched) == 0);
     }
@@ -1305,6 +1117,7 @@ int main(void)
     test_advance_arguments();
     test_advance();
     test_advance_exact();
+    test_shared_one_thread();
     test_against_random();
     printf("All search tests passed (%ld checks), "
            "sizeof(hr_mcts_node) = %zu bytes\n",

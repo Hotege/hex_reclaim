@@ -1,6 +1,6 @@
 # Results
 
-What the programs of this library have shown about hex_reclaim so far. The measurements were made from 2026-11-27 to 2026-11-29, with GCC `-O2` on a 2-core cloud Xeon, one thread per search or solve.
+What the programs of this library have shown about hex_reclaim so far. The measurements were made from 2026-11-27 to 2026-11-29, with GCC `-O2` on a 2-core cloud Xeon, one thread per search or solve except under [Parallel search](#parallel-search).
 
 `n` is the radius of the board and `m` the number of pieces per player. P0 moves first. There are two kinds of results:
 
@@ -14,6 +14,7 @@ What the programs of this library have shown about hex_reclaim so far. The measu
 - Nothing is proven from the empty board of any larger board.
 - P0 won more than half of the games in every setting measured, but how often depends strongly on how well the sides play.
 - At equal time, a search with sweeping playouts beats one with uniformly random playouts on radius 4 and more: in about 9 games of 10 or better from radius 5 on.
+- With 10 ms per move, 2 threads won 58% of the games against 1, whether they shared a tree or searched separately; the shared tree won 54% against the separate ones.
 - The results do not show which `n` and `m` to choose, or what compensation P1 should get on the larger boards.
 
 ## Solved boards
@@ -114,16 +115,41 @@ These were compared in shorter series at 5 ms per move on radius 3 to 6, with 10
 
 ## Parallel search
 
-Two searches side by side (`hr_parallel_run`, 2 threads on 2 cores) played one search, both with 10 ms of wall-clock time for each move. Openings and sides as in the playout matches.
+Two threads on 2 cores, used in two ways: one search shared by both (tree parallelization, `hr_mcts_run_shared`), or one search for each (root parallelization), whose statistics are added up. Without a transposition table unless stated. More than 2 threads were not measured.
 
-| Board | Games | Won by the two searches, with 95% interval | Iterations per move: two together, one |
-|---|---|---|---|
-| n=3, m=6 | 160 | 51 ± 8% | 16,900, 10,100 |
-| n=4, m=6 | 160 | 54 ± 8% | 14,100, 8,400 |
-| n=5, m=12 | 120 | 58 ± 9% | 11,700, 6,600 |
-| n=6, m=20 | 100 | 61 ± 10% | 10,000, 5,600 |
+### Iterations
 
-Together this is 298 of 540 games, or 55 ± 4%: a modest gain, less clear on small boards. The two searches ran in batches of 512 iterations each, starting new threads for every batch, so that they reached 1.7 to 1.8 times the iterations of the single search rather than twice as many. More than 2 threads were not measured.
+Iterations per second, as a multiple of those of one thread with `hr_mcts_run`.
+
+| Board | One thread alone, iterations per second | `hr_mcts_run_shared`, 1 thread | Shared tree, 2 threads | Separate trees, 2 threads |
+|---|---|---|---|---|
+| n=3, m=6 | 417,000 | 0.96 | 1.67 | 1.90 |
+| n=4, m=6 | 272,000 | 0.93 | 1.68 | 1.80 |
+| n=5, m=12 | 188,000 | 0.96 | 1.70 | 1.78 |
+| n=6, m=20 | 142,000 | 0.99 | 1.86 | 1.92 |
+
+- These are searches of the empty board for 100 ms, medians of 7. With 10 ms (31 runs) or with a transposition table (7 runs), the shared tree reached 1.54 to 1.77 times, separate trees 1.77 to 1.94 times.
+- **Later in the game the shared tree gains less.** Over 40 positions of each board reached by random moves, with 10 ms each and leaving out positions proven in that time, it reached 1.38 to 1.57 times, separate trees 1.79 to 2.01 times.
+- **Sharing costs one thread little:** 0 to 7% of its speed. With one thread it grows exactly the tree that `hr_mcts_run` grows.
+
+### Strength at equal time
+
+Share of the games won by the side named first, with 95% intervals. Every side had the same wall-clock time for each move.
+
+| Board | Games | Shared tree against 1 thread | Separate trees against 1 thread | Shared tree against separate trees |
+|---|---|---|---|---|
+| n=3, m=6 | 320 | 51 ± 5% | 51 ± 5% | 52 ± 5% |
+| n=4, m=6 | 320 | 54 ± 5% | 55 ± 5% | 54 ± 5% |
+| n=5, m=12 | 240 | 58 ± 6% | 62 ± 6% | 54 ± 6% |
+| n=6, m=20 | 200 | 76 ± 6% | 71 ± 6% | 59 ± 7% |
+| All | 1080 | 58 ± 3% | 58 ± 3% | 54 ± 3% |
+
+These had 10 ms per move. With 40 ms, the shared tree won 53 ± 4% of 540 games against separate trees: 53%, 51%, 52% and 55% from radius 3 to 6, on half as many games each.
+
+- **Both ways help, little on radius 3 and much on radius 6.**
+- **Against one thread they come out the same.** In total both won 627 of 1080 games.
+- **Against each other, the shared tree is slightly ahead at 10 ms,** although it runs fewer iterations. With 40 ms its lead could be chance.
+- An earlier series called `hr_parallel_run` in batches of 512 iterations, starting new threads for every batch: the two searches then reached 1.7 to 1.8 times the iterations of one and won 298 of 540 games, or 55 ± 4%.
 
 ## Win rate of the first player
 
@@ -166,6 +192,7 @@ All searches here used uniformly random playouts. Flat Monte Carlo, used for com
 ## Method
 
 - **Playout and parallel matches.** Each opening of two random moves was played twice with the sides swapped. Each move started a new search without a table, with an array of 2^22 nodes, which ran in batches of 32 iterations until its time was used up. A game ended once a side had locked in more than half of the cells.
+- **Threads in the parallel matches.** Each side with 2 threads started them once for every move, one array of 2^22 nodes for a shared tree and two for separate ones. Separate searches stopped as soon as one of them had proven the position. The matches of one board used the same openings for all three pairings.
 - **Other matches.** The sides take turns moving first. Every move starts a new search from the current position, with an array of 2^22 nodes and, for a side using a table, 2^20 entries. The move played is the one `hr_mcts_best` returns. A game ends once a side has locked in more than half of the cells. The exploration constant is 0.35 unless stated otherwise.
 - **Intervals** are binomial, treating the games as independent.
 - **Proofs on radius 2.** Node arrays of 2^27 nodes for `m` = 1 and 2^28 for the two `m` = 2 runs; tables of 2^25 entries; seed 99 for `m` = 1 and 12345 otherwise. With the same seed and playouts, and arrays that do not fill up, the iteration counts repeat exactly. The proofs with sweeping playouts used arrays of 2^26 and 2^27 nodes.

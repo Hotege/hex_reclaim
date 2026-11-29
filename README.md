@@ -139,7 +139,7 @@ int main(void)
 - **Time limits.** `hr_mcts_run` may be called repeatedly: run small batches and check the clock in between.
 - **Proven results.** `hr_mcts_proven` returns the winner with best play once it is known, and the search then stops. The `proven` field of `hr_mcts_move` says the same about a single move.
 - **All moves.** `hr_mcts_moves` reports visits and wins of every distinct move of the searched position.
-- **Threads.** One search runs on one thread. [Parallel search](#parallel-search) runs several side by side.
+- **Threads.** `hr_mcts_run` uses one thread. [Parallel search](#parallel-search) puts several to work, on one tree or on separate ones.
 - **After a move.** `hr_mcts_advance` makes a move in the searched position and keeps the part of the tree below it, with its statistics and proofs; the other nodes become free again. Call it for every move made, of either side. It works within the node array and the table, and uses up to about 100 KB of stack. Starting over with `hr_mcts_init` is always possible too.
 - **Playouts.** The search judges positions with `hr_pos_sweeping_playout`. Set the field `playout` after initialization to use `hr_pos_playout` instead, or a function of your own with the same signature, for example to try another policy.
 - **Tuning.** The field `exploration` (default `HR_MCTS_EXPLORATION`, 0.35) may be changed after initialization.
@@ -157,32 +157,41 @@ What the table brought in measurements with one thread and uniformly random play
 `hexreclaim_parallel.h` runs random games and tree searches on several POSIX threads. Each function starts its threads, takes part with the calling thread and returns when all of them are done.
 
 - **Random games.** `hr_parallel_playouts` plays a number of uniformly random games from a position and counts the wins. The result depends on the position, the number of games and the seed, not on the number of threads.
-- **Tree search.** `hr_parallel_run` runs several searches of one position side by side, each with its own node array, table and seed (root parallelization). `hr_parallel_best`, `hr_parallel_moves` and `hr_parallel_proven` add up what they have found. Once one search has proven the position, the others stop. To keep the trees after a move, call `hr_mcts_advance` on every search.
+- **Tree search.** Several threads can all work on one tree, or each on a search of its own. `hr_parallel_tree_run` is told the number of iterations of all threads together, `hr_parallel_run` the number for each search. Both stop early once the position is proven.
+
+| | One tree (tree parallelization) | Separate trees (root parallelization) |
+|---|---|---|
+| Run with | `hr_parallel_tree_run` on one search | `hr_parallel_run` on several searches |
+| Memory | one node array and table | a node array and table for each search |
+| Read the result with | `hr_mcts_best`, `hr_mcts_moves` | `hr_parallel_best`, `hr_parallel_moves`, which add up the searches |
+| Same result every time | no, it depends on the timing | yes, until a search proves the position |
+| Atomic operations | needed, otherwise one thread does the work | not needed |
+| Iterations on 2 cores, against 1 thread | 1.4 to 1.9 times | 1.8 to 2.0 times |
+| Games won against 1 thread, 10 ms per move | 58% | 58% |
+| Games won against the other, 10 ms per move | 54% | 46% |
 
 ```c
 #include <stdio.h>
 #include "hexreclaim_parallel.h"
 
 #define THREADS 4
-#define NODES (1u << 20)                       /* 16 MiB per search */
+#define NODES (1u << 22)                       /* 64 MiB, for all threads */
 
 int main(void)
 {
-    static hr_mcts_node nodes[THREADS][NODES];
-    static hr_mcts searches[THREADS];
+    static hr_mcts_node nodes[NODES];
+    static hr_mcts search;
     hr_game g;
     if (hr_init(&g, 3, 3) != HR_OK)
         return 1;
 
     const hr_board *board = hr_game_board(&g);
-    for (int i = 0; i < THREADS; i++)
-        if (hr_mcts_init(&searches[i], board, hr_game_position(&g), nodes[i],
-                         NODES, 1 + i /* a seed of its own */) != HR_OK)
-            return 1;
-    if (hr_parallel_run(searches, THREADS, 20000 /* each */) != HR_OK)
+    if (hr_mcts_init(&search, board, hr_game_position(&g), nodes, NODES,
+                     1 /* seed */) != HR_OK ||
+        hr_parallel_tree_run(&search, THREADS, 80000 /* in total */) != HR_OK)
         return 1;
 
-    hr_mcts_move best = hr_parallel_best(searches, THREADS);
+    hr_mcts_move best = hr_mcts_best(&search);
     printf("win rate %.2f over %u visits\n",
            (double)best.wins / best.visits, (unsigned)best.visits);
     hr_apply(&g, hr_action_decode(board, best.action));
@@ -190,7 +199,19 @@ int main(void)
 }
 ```
 
-On a machine with 2 cores, 2 threads ran random games and search iterations about twice as fast as 1. Strength gains less, since adding up independent searches is not the same as one search with as many iterations: each builds its own tree. With 10 ms per move, 2 searches on 2 cores won 55% of 540 games against a single one, from 51% on radius 3 to 61% on radius 6 (see [RESULTS.md](RESULTS.md#parallel-search)). Sharing one tree between threads (tree parallelization) is not implemented; it needs atomic operations, which C99 does not provide.
+- **Sharing a tree.** A search is shared only while it runs: before and after, it is an ordinary one, so a transposition table, `hr_mcts_advance` and a playout function of your own work as usual. The playout function is then called by all the threads at once. Each iteration counts as a lost visit until its result is known (virtual loss), which steers the threads to different moves. With one thread the result is that of `hr_mcts_run`.
+- **Threads of your own.** `hr_parallel_tree_run` starts its threads anew at every call, so give it thousands of iterations at a time. To search until a deadline, start your threads once and let each call `hr_mcts_run_shared` in small batches, with a generator of its own, while watching the clock. No other function may use the search meanwhile.
+- **Atomic operations.** C99 has none. Sharing a tree uses the builtins of GCC and compatible compilers; `hr_mcts_shared_supported` tells whether the build has them.
+- **Separate trees.** Give each search its own memory and seed. To keep the trees after a move, call `hr_mcts_advance` on every search.
+
+```c
+for (int i = 0; i < THREADS; i++)
+    hr_mcts_init(&searches[i], board, pos, nodes[i], NODES, 1 + i);
+hr_parallel_run(searches, THREADS, 20000 /* each */);
+hr_mcts_move best = hr_parallel_best(searches, THREADS);
+```
+
+On a machine with 2 cores, 2 threads ran random games about twice as fast as 1. Search iterations gain a little less on one tree, where the threads write to the same nodes. In strength, both ways won 58% of 1080 games against a single thread with 10 ms per move, from about half on radius 3 to 71 to 76% on radius 6. Against each other, the shared tree won 54 ± 3%; with 40 ms per move, 53 ± 4%, which is too close to half to tell (see [RESULTS.md](RESULTS.md#parallel-search)). More than 2 threads were not measured.
 
 ## Exhaustive solver
 
@@ -266,8 +287,8 @@ for (int r = -n; r <= n; r++)
 | Actions | `hr_action_place` `hr_action_sweep` `hr_action_cell` `hr_action_type` `hr_action_dir` `hr_action_encode` `hr_action_decode` |
 | Simulation | `hr_pos_apply` `hr_pos_actions` `hr_pos_random_action` `hr_pos_playout` `hr_pos_sweeping_action` `hr_pos_sweeping_playout` |
 | Random numbers | `hr_rng_seed` `hr_rng_next` `hr_rng_below` |
-| Tree search | `hr_mcts_init` `hr_mcts_set_table` `hr_mcts_run` `hr_mcts_advance` `hr_mcts_best` `hr_mcts_moves` `hr_mcts_iterations` `hr_mcts_proven` |
-| Parallel | `hr_parallel_playouts` `hr_parallel_run` `hr_parallel_best` `hr_parallel_moves` `hr_parallel_proven` |
+| Tree search | `hr_mcts_init` `hr_mcts_set_table` `hr_mcts_run` `hr_mcts_run_shared` `hr_mcts_shared_supported` `hr_mcts_advance` `hr_mcts_best` `hr_mcts_moves` `hr_mcts_iterations` `hr_mcts_proven` |
+| Parallel | `hr_parallel_playouts` `hr_parallel_tree_run` `hr_parallel_run` `hr_parallel_best` `hr_parallel_moves` `hr_parallel_proven` |
 | Solver | `hr_solver_init` `hr_solver_winner` `hr_solver_score` |
 | Errors | `hr_status_str` |
 
@@ -284,16 +305,16 @@ The rules follow the design document (2026-11-26 version). The following are cho
 - Even if one player has locked in more than half of the cells, the game continues until no empty cell remains. Only `HR_PLAY_TO_DECIDED` playouts stop there.
 - When one piece is blocked in several directions, each of those directions is a legal move, and `hr_legal_moves` lists them separately.
 - Cell sets are bit sets of four 64-bit words. Boards of radius 4 or less (up to 61 cells) use only the first word and simulate fastest.
-- GCC and Clang builtins are used where available; define `HR_NO_BUILTINS` to build with portable C only.
+- GCC and Clang builtins are used where available; define `HR_NO_BUILTINS` to build with portable C only. Threads then cannot share a search.
 
 ## Thread safety
 
-Separate `hr_game` and `hr_pos` objects are independent of each other, and any number of threads may share one `hr_board`. Give each thread its own positions and its own `hr_rng` with its own seed, each search its own node array and table, and each solver its own table. If multiple threads modify the same object, you must do your own locking; the [parallel module](#parallel-search) does so for what it offers.
+Separate `hr_game` and `hr_pos` objects are independent of each other, and any number of threads may share one `hr_board`. Give each thread its own positions and its own `hr_rng` with its own seed, each search its own node array and table, and each solver its own table. If multiple threads modify the same object, you must do your own locking; the [parallel module](#parallel-search) does so for what it offers. The one function that several threads may call on the same object is `hr_mcts_run_shared`.
 
 ## Tests
 
 - `tests/test_hexreclaim.c` contains test cases for each rule, plus differential testing over 4152 random games with radius 1–8: every move is compared against a separately written naive model, and after each game ends, replay and step-by-step undo are checked.
 - `tests/test_sim.c` tests the simulation layer: the cell sets stay consistent, actions lead to exactly the positions the legal moves lead to, sampled moves of both policies follow the documented distributions, playouts agree with move-by-move play in both stopping modes, and the position hash spreads well and separates the positions of many random games.
-- `tests/test_mcts.c` tests the tree search: visit counts, win counts and proofs are consistent throughout the tree; proven results agree with an exhaustive solver on the radius-1 board and on radius-2 endgames; with a transposition table only equal positions share children; searches are reproducible and play out games as told; after a move, exactly the part of the tree below the new position survives; and the search beats random play.
+- `tests/test_mcts.c` tests the tree search: visit counts, win counts and proofs are consistent throughout the tree; proven results agree with an exhaustive solver on the radius-1 board and on radius-2 endgames; with a transposition table only equal positions share children; searches are reproducible and play out games as told; after a move, exactly the part of the tree below the new position survives; one thread sharing a search grows the same tree as `hr_mcts_run`; and the search beats random play.
 - `tests/test_solve.c` tests the exhaustive solver against a plain search of every line, on all of radius 1 and on radius-2 endgames, and checks its results against each other, under symmetry and against the tree search. It runs for about a minute.
-- `tests/test_parallel.c` tests that random games give the same counts with any number of threads, that searches run side by side do what they do alone, that their statistics add up, and that their proofs agree with the solver. It is meant to be run under ThreadSanitizer as well.
+- `tests/test_parallel.c` tests that random games give the same counts with any number of threads, that searches run side by side do what they do alone, that their statistics add up, and that their proofs agree with the solver. Trees that several threads grow are checked for consistency after every run and move, and their proofs against the solver. It is meant to be run under ThreadSanitizer as well.
