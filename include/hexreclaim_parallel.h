@@ -1,10 +1,11 @@
 /**
  * @file hexreclaim_parallel.h
- * @brief Random games and tree searches on several threads, with POSIX threads.
+ * @brief Random games and tree searches on several threads.
  *
- * This module is optional: it is the only one that starts threads, and it needs
- * a POSIX system (link with `-pthread`, and with `-lm` for the tree search).
- * The rest of the library remains plain C99.
+ * This module is optional: it is the only one that starts threads. It needs
+ * those of Windows (Vista or later) or of a POSIX system, where it is compiled
+ * and linked with `-pthread`. The rest of the library remains plain C99. The
+ * tree search needs the math library too (`-lm` with GCC and Clang).
  *
  * Like the rest of the library it has no mutable global state and does no I/O.
  * It allocates no memory itself; the system allocates the threads. Each

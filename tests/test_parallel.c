@@ -195,7 +195,7 @@ static void start(hr_mcts *s, size_t count, const hr_board *b, const hr_pos *p,
  */
 static void check_sums(const hr_mcts *s, size_t count)
 {
-    static long visits[HR_ACTION_LIMIT], wins[HR_ACTION_LIMIT];
+    static uint64_t visits[HR_ACTION_LIMIT], wins[HR_ACTION_LIMIT];
     static int proven[HR_ACTION_LIMIT];
     hr_mcts_move one[HR_MAX_MOVES], total[HR_MAX_MOVES];
     size_t moves = hr_mcts_moves(&s[0], NULL, 0);

@@ -4,16 +4,26 @@ CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -Wpedantic
 CPPFLAGS += -Iinclude
 # Needed by the tree search only.
 LDLIBS  += -lm
-# Needed by the parallel module only, which requires POSIX threads.
+# For Windows (MinGW-w64), programs are named *.exe and threads need no flag.
+# Elsewhere the parallel module, and it alone, needs POSIX threads.
+TARGET := $(shell $(CC) -dumpmachine)
+ifneq (,$(findstring mingw,$(TARGET))$(findstring windows-gnu,$(TARGET)))
+EXE     := .exe
+THREADS :=
+else
+EXE     :=
 THREADS := -pthread
+endif
+# Command that runs the tests, e.g. wine for a cross build.
+RUN     ?=
 
 BUILD := build
 LIB   := $(BUILD)/libhexreclaim.a
 OBJS  := $(BUILD)/hexreclaim.o $(BUILD)/hexreclaim_mcts.o \
          $(BUILD)/hexreclaim_solve.o $(BUILD)/hexreclaim_parallel.o
-TESTS := $(BUILD)/test_hexreclaim $(BUILD)/test_sim $(BUILD)/test_mcts \
-         $(BUILD)/test_solve $(BUILD)/test_parallel
-PROGS := $(BUILD)/play $(BUILD)/mc $(BUILD)/solve $(TESTS)
+TESTS := $(patsubst %,$(BUILD)/%$(EXE),test_hexreclaim test_sim test_mcts \
+                                        test_solve test_parallel)
+PROGS := $(patsubst %,$(BUILD)/%$(EXE),play mc solve) $(TESTS)
 
 .PHONY: all test clean
 
@@ -41,42 +51,43 @@ $(BUILD)/hexreclaim_parallel.o: src/hexreclaim_parallel.c \
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
-$(BUILD)/play: examples/play.c $(LIB) include/hexreclaim.h \
+$(BUILD)/play$(EXE): examples/play.c $(LIB) include/hexreclaim.h \
 		include/hexreclaim_mcts.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) $(LDLIBS) -o $@
 
-$(BUILD)/mc: examples/mc.c $(LIB) include/hexreclaim.h
+$(BUILD)/mc$(EXE): examples/mc.c $(LIB) include/hexreclaim.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) -o $@
 
-$(BUILD)/solve: examples/solve.c $(LIB) include/hexreclaim.h \
+$(BUILD)/solve$(EXE): examples/solve.c $(LIB) include/hexreclaim.h \
 		include/hexreclaim_solve.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) -o $@
 
-$(BUILD)/test_hexreclaim: tests/test_hexreclaim.c $(LIB) include/hexreclaim.h
+$(BUILD)/test_hexreclaim$(EXE): tests/test_hexreclaim.c $(LIB) \
+		include/hexreclaim.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) -o $@
 
-$(BUILD)/test_sim: tests/test_sim.c $(LIB) include/hexreclaim.h
+$(BUILD)/test_sim$(EXE): tests/test_sim.c $(LIB) include/hexreclaim.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) -o $@
 
-$(BUILD)/test_mcts: tests/test_mcts.c tests/tree_check.h $(LIB) \
+$(BUILD)/test_mcts$(EXE): tests/test_mcts.c tests/tree_check.h $(LIB) \
 		include/hexreclaim.h include/hexreclaim_mcts.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) $(LDLIBS) -o $@
 
-$(BUILD)/test_solve: tests/test_solve.c $(LIB) include/hexreclaim.h \
+$(BUILD)/test_solve$(EXE): tests/test_solve.c $(LIB) include/hexreclaim.h \
 		include/hexreclaim_mcts.h include/hexreclaim_solve.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) $(LDLIBS) -o $@
 
-$(BUILD)/test_parallel: tests/test_parallel.c tests/tree_check.h $(LIB) \
+$(BUILD)/test_parallel$(EXE): tests/test_parallel.c tests/tree_check.h $(LIB) \
 		include/hexreclaim.h include/hexreclaim_mcts.h \
 		include/hexreclaim_parallel.h include/hexreclaim_solve.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(THREADS) $(LDFLAGS) $< $(LIB) $(LDLIBS) -o $@
 
 test: $(TESTS)
-	./$(BUILD)/test_hexreclaim
-	./$(BUILD)/test_sim
-	./$(BUILD)/test_mcts
-	./$(BUILD)/test_solve
-	./$(BUILD)/test_parallel
+	$(RUN) ./$(BUILD)/test_hexreclaim$(EXE)
+	$(RUN) ./$(BUILD)/test_sim$(EXE)
+	$(RUN) ./$(BUILD)/test_mcts$(EXE)
+	$(RUN) ./$(BUILD)/test_solve$(EXE)
+	$(RUN) ./$(BUILD)/test_parallel$(EXE)
 
 clean:
 	rm -rf $(BUILD)

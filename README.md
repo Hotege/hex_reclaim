@@ -1,6 +1,6 @@
 # hexreclaim
 
-A C99 library that maintains the state of hex_reclaim games, simulates them, searches for moves and solves the smallest boards. It depends only on the standard library (the tree search also needs the math library, `-lm`), performs no dynamic memory allocation, has no mutable global state and does no I/O. Only the optional parallel module starts threads, and it needs POSIX threads.
+A C99 library that maintains the state of hex_reclaim games, simulates them, searches for moves and solves the smallest boards. It depends only on the standard library (the tree search also needs the math library, `-lm`), performs no dynamic memory allocation, has no mutable global state and does no I/O. Only the optional parallel module starts threads; it runs on POSIX systems and on Windows.
 
 ## Building
 
@@ -18,9 +18,29 @@ You can also drop `include/hexreclaim.h` and `src/hexreclaim.c` straight into yo
 |---|---|---|
 | [Tree search](#tree-search) | `hexreclaim_mcts` | `-lm` |
 | [Exhaustive solver](#exhaustive-solver) | `hexreclaim_solve` | – |
-| [Parallel search](#parallel-search) | `hexreclaim_parallel`, and the tree search | POSIX threads: `-pthread`, `-lm` |
+| [Parallel search](#parallel-search) | `hexreclaim_parallel`, and the tree search | POSIX threads (`-pthread`) or Windows; `-lm` |
 
-The Makefile builds all of them, so it expects POSIX threads.
+The Makefile builds all of them, so outside Windows it expects POSIX threads.
+
+### Windows
+
+On Windows the parallel module uses the threads of the system (Vista or later), and no thread library is needed.
+
+- **MinGW-w64.** Run `make` as above, in a shell that has the Unix tools it calls, such as that of MSYS2. To build on another system, name the compiler and the archiver, and for the tests a command that runs Windows programs:
+
+  ```sh
+  make test CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar RUN=wine
+  ```
+
+- **Microsoft's compiler.** The Makefile is not meant for it. Add the sources you need to your project, or name them in a developer command prompt:
+
+  ```bat
+  cl /O2 /Iinclude examples\play.c src\hexreclaim.c src\hexreclaim_mcts.c
+  ```
+
+  Threads can share a search on x86 and x64. On ARM, `hr_parallel_tree_run` uses one thread; the other parallel functions use as many as asked.
+
+The Windows code was tested in 64-bit and 32-bit programs built with MinGW-w64 GCC 13 and run under Wine, not on Windows itself. The library has not been built with Microsoft's compiler yet.
 
 ## Two layers
 
@@ -154,7 +174,7 @@ What the table brought in measurements with one thread and uniformly random play
 
 ## Parallel search
 
-`hexreclaim_parallel.h` runs random games and tree searches on several POSIX threads. Each function starts its threads, takes part with the calling thread and returns when all of them are done.
+`hexreclaim_parallel.h` runs random games and tree searches on several threads, those of POSIX or of Windows. Each function starts its threads, takes part with the calling thread and returns when all of them are done.
 
 - **Random games.** `hr_parallel_playouts` plays a number of uniformly random games from a position and counts the wins. The result depends on the position, the number of games and the seed, not on the number of threads.
 - **Tree search.** Several threads can all work on one tree, or each on a search of its own. `hr_parallel_tree_run` is told the number of iterations of all threads together, `hr_parallel_run` the number for each search. Both stop early once the position is proven.
@@ -201,7 +221,7 @@ int main(void)
 
 - **Sharing a tree.** A search is shared only while it runs: before and after, it is an ordinary one, so a transposition table, `hr_mcts_advance` and a playout function of your own work as usual. The playout function is then called by all the threads at once. Each iteration counts as a lost visit until its result is known (virtual loss), which steers the threads to different moves. With one thread the result is that of `hr_mcts_run`.
 - **Threads of your own.** `hr_parallel_tree_run` starts its threads anew at every call, so give it thousands of iterations at a time. To search until a deadline, start your threads once and let each call `hr_mcts_run_shared` in small batches, with a generator of its own, while watching the clock. No other function may use the search meanwhile.
-- **Atomic operations.** C99 has none. Sharing a tree uses the builtins of GCC and compatible compilers; `hr_mcts_shared_supported` tells whether the build has them.
+- **Atomic operations.** C99 has none. Sharing a tree uses the builtins of GCC and compatible compilers, or the intrinsics of Microsoft's compiler on x86 and x64; `hr_mcts_shared_supported` tells whether the build has them.
 - **Separate trees.** Give each search its own memory and seed. To keep the trees after a move, call `hr_mcts_advance` on every search.
 
 ```c
@@ -305,7 +325,7 @@ The rules follow the design document (2026-11-26 version). The following are cho
 - Even if one player has locked in more than half of the cells, the game continues until no empty cell remains. Only `HR_PLAY_TO_DECIDED` playouts stop there.
 - When one piece is blocked in several directions, each of those directions is a legal move, and `hr_legal_moves` lists them separately.
 - Cell sets are bit sets of four 64-bit words. Boards of radius 4 or less (up to 61 cells) use only the first word and simulate fastest.
-- GCC and Clang builtins are used where available; define `HR_NO_BUILTINS` to build with portable C only. Threads then cannot share a search.
+- GCC and Clang builtins are used where available, and so are the atomic intrinsics of Microsoft's compiler; define `HR_NO_BUILTINS` to build with portable C only. Threads then cannot share a search.
 
 ## Thread safety
 

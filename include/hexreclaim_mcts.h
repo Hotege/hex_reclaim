@@ -253,7 +253,8 @@ uint32_t hr_mcts_run(hr_mcts *search, uint32_t iterations);
  * @brief Tells whether threads can share a search on this build.
  *
  * This needs atomic operations, which C99 does not have. The library uses those
- * of GCC, Clang and compilers compatible with them, unless it is built with
+ * of GCC, Clang and compilers compatible with them, or the intrinsics of
+ * Microsoft's compiler on x86 and x64, unless it is built with
  * `HR_NO_BUILTINS`.
  *
  * @return `true` if hr_mcts_run_shared() runs iterations.

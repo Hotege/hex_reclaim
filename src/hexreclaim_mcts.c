@@ -24,9 +24,11 @@
  * Threads can share a search, see hr_mcts_run_shared(). The code that runs
  * iterations serves both cases: its argument `shared` is a constant in each
  * caller, and every access to memory that other threads may write goes through
- * the functions load(), replace(), add() and store(), which are atomic in a
- * shared search and plain otherwise. All atomic accesses are sequentially
- * consistent; they cost little next to a playout. In a shared search:
+ * the functions load(), replace(), add(), store() and enter(), which are atomic
+ * in a shared search and plain otherwise. The atomic operations are those of
+ * GCC and compatible compilers, or the intrinsics of Microsoft's compiler on
+ * x86 and x64. All atomic accesses are sequentially consistent; they cost
+ * little next to a playout. In a shared search:
  *
  * - A node gets its children from one thread, which claims it first by setting
  *   the busy bit, fills the children and then publishes their number. Others
@@ -76,17 +78,100 @@ typedef char hr_mcts_fields_fit[(HR_ACTION_LIMIT <= 2048 &&
                                     ? 1 : -1];
 
 /*
- * Whether threads can share a search: the compiler offers the atomic builtins
- * of GCC, and the processor can do them on 32 bits without locks.
+ * Whether threads can share a search, and with which atomic operations: the
+ * builtins of GCC if the compiler offers them and the processor can do them on
+ * 32 bits without locks, or the intrinsics of Microsoft's compiler on x86 and
+ * x64.
  */
-#if !defined(HR_NO_BUILTINS) && defined(__ATOMIC_SEQ_CST) && \
-    defined(__GCC_ATOMIC_INT_LOCK_FREE)
+#ifndef HR_NO_BUILTINS
+#if defined(__ATOMIC_SEQ_CST) && defined(__GCC_ATOMIC_INT_LOCK_FREE)
 #if __GCC_ATOMIC_INT_LOCK_FREE == 2
+#define ATOMICS_GCC
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)) && \
+    !defined(_M_ARM64EC)
+#define ATOMICS_MSVC
+#include <intrin.h>
+#endif
+#endif
+#if defined(ATOMICS_GCC) || defined(ATOMICS_MSVC)
 #define SHARED_SEARCH 1
-#endif
-#endif
-#ifndef SHARED_SEARCH
+#else
 #define SHARED_SEARCH 0
+#endif
+
+/* ====================================================== Atomic operations */
+
+/*
+ * sync_load(), sync_replace(), sync_fetch_add() and sync_store() read, compare
+ * and exchange, add to and write a 32-bit word, each as one sequentially
+ * consistent step. They exist only if SHARED_SEARCH is 1.
+ */
+#if defined(ATOMICS_GCC)
+
+static inline uint32_t sync_load(const uint32_t *word)
+{
+    return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+}
+
+static inline bool sync_replace(uint32_t *word, uint32_t *expected,
+                                uint32_t desired)
+{
+    return __atomic_compare_exchange_n(word, expected, desired, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static inline uint32_t sync_fetch_add(uint32_t *word, uint32_t amount)
+{
+    return __atomic_fetch_add(word, amount, __ATOMIC_SEQ_CST);
+}
+
+static inline void sync_store(uint32_t *word, uint32_t value)
+{
+    __atomic_store_n(word, value, __ATOMIC_SEQ_CST);
+}
+
+#elif defined(ATOMICS_MSVC)
+
+/* The intrinsics work on long, which Windows gives 32 bits. */
+typedef char hr_mcts_long_fits[sizeof(long) == sizeof(uint32_t) ? 1 : -1];
+
+static inline uint32_t sync_load(const uint32_t *word)
+{
+    /*
+     * On x86 and x64 a plain load is sequentially consistent if every store is
+     * a locked instruction, as those below are. The barrier keeps the compiler
+     * from moving later accesses before the load.
+     */
+    uint32_t value = (uint32_t)*(const volatile long *)word;
+#pragma warning(suppress : 4996) /* _ReadWriteBarrier() is deprecated */
+    _ReadWriteBarrier();
+    return value;
+}
+
+static inline bool sync_replace(uint32_t *word, uint32_t *expected,
+                                uint32_t desired)
+{
+    uint32_t found = (uint32_t)_InterlockedCompareExchange(
+        (volatile long *)word, (long)desired, (long)*expected);
+
+    if (found == *expected)
+        return true;
+    *expected = found;
+    return false;
+}
+
+static inline uint32_t sync_fetch_add(uint32_t *word, uint32_t amount)
+{
+    return (uint32_t)_InterlockedExchangeAdd((volatile long *)word,
+                                             (long)amount);
+}
+
+static inline void sync_store(uint32_t *word, uint32_t value)
+{
+    _InterlockedExchange((volatile long *)word, (long)value);
+}
+
 #endif
 
 /* ========================================================== Shared memory */
@@ -102,7 +187,7 @@ static inline uint32_t load(const uint32_t *word, bool shared)
 {
 #if SHARED_SEARCH
     if (shared)
-        return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        return sync_load(word);
 #endif
     (void)shared;
     return *word;
@@ -123,8 +208,7 @@ static inline bool replace(uint32_t *word, uint32_t *expected,
 {
 #if SHARED_SEARCH
     if (shared)
-        return __atomic_compare_exchange_n(word, expected, desired, false,
-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return sync_replace(word, expected, desired);
 #endif
     (void)shared;
     if (*word != *expected) {
@@ -146,7 +230,7 @@ static inline void add(uint32_t *word, uint32_t amount, bool shared)
 {
 #if SHARED_SEARCH
     if (shared) {
-        __atomic_fetch_add(word, amount, __ATOMIC_SEQ_CST);
+        sync_fetch_add(word, amount);
         return;
     }
 #endif
@@ -165,7 +249,7 @@ static inline void store(uint32_t *word, uint32_t value, bool shared)
 {
 #if SHARED_SEARCH
     if (shared) {
-        __atomic_store_n(word, value, __ATOMIC_SEQ_CST);
+        sync_store(word, value);
         return;
     }
 #endif
@@ -552,7 +636,7 @@ static inline uint32_t enter(hr_mcts_node *node, bool shared)
 {
 #if SHARED_SEARCH
     if (shared)
-        return __atomic_fetch_add(&node->visits, 1, __ATOMIC_SEQ_CST);
+        return sync_fetch_add(&node->visits, 1);
 #endif
     (void)shared;
     return node->visits;
