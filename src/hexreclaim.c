@@ -19,6 +19,9 @@
 typedef char hr_no_cell_is_valid[(HR_MAX_CELLS <= HR_NO_CELL &&
                                   HR_NO_CELL < 64 * HR_SET_WORDS) ? 1 : -1];
 
+/* Fails to compile if an action could be cut short by its type. */
+typedef char hr_actions_fit[(HR_ACTION_LIMIT <= UINT16_MAX + 1L) ? 1 : -1];
+
 /** @brief Change in `q` for one step, indexed by ::hr_dir. */
 static const int DQ[HR_DIR_COUNT] = {1, 1, 0, -1, -1, 0};
 /** @brief Change in `r` for one step, indexed by ::hr_dir. */
@@ -221,8 +224,8 @@ static inline int play(const hr_board *board, hr_pos *pos, hr_action action)
             set_add(pos->claimed[player], i);
             swept++;
         }
-        pos->empty_count = (uint8_t)(pos->empty_count - swept);
-        pos->score[player] = (uint8_t)(pos->score[player] + swept);
+        pos->empty_count = (hr_count)(pos->empty_count - swept);
+        pos->score[player] = (hr_count)(pos->score[player] + swept);
         pos->in_hand[player]++;
     }
     pos->turn ^= 1;
@@ -386,20 +389,22 @@ hr_status hr_board_init(hr_board *board, int radius)
         return HR_ERR_ARG;
 
     memset(board, 0, sizeof *board);
-    memset(board->neighbor, HR_NO_CELL, sizeof board->neighbor);
+    for (int i = 0; i < HR_MAX_CELLS; i++)
+        for (int d = 0; d < HR_DIR_COUNT; d++)
+            board->neighbor[i][d] = HR_NO_CELL;
     board->radius = (uint8_t)radius;
 
     int cells = 0;
     for (int r = -radius; r <= radius; r++) {
         int last = r < 0 ? radius : radius - r;
-        board->row_start[r + radius] = (uint8_t)cells;
+        board->row_start[r + radius] = (hr_count)cells;
         for (int q = row_first_q(radius, r); q <= last; q++) {
             board->q[cells] = (int8_t)q;
             board->r[cells] = (int8_t)r;
             cells++;
         }
     }
-    board->cells = (uint8_t)cells;
+    board->cells = (hr_count)cells;
     board->words = (uint8_t)((cells + 63) / 64);
 
     for (int c = 0; c < cells; c++) {
@@ -407,7 +412,7 @@ hr_status hr_board_init(hr_board *board, int radius)
             hr_coord next = {board->q[c] + DQ[d], board->r[c] + DR[d]};
             int i = hr_board_index(board, next);
             if (i >= 0)
-                board->neighbor[c][d] = (uint8_t)i;
+                board->neighbor[c][d] = (hr_count)i;
         }
     }
     return HR_OK;
@@ -447,11 +452,11 @@ hr_status hr_pos_init(hr_pos *pos, const hr_board *board, int pieces)
 
     memset(pos, 0, sizeof *pos);
     pos->radius = board->radius;
-    pos->pieces = (uint8_t)pieces;
+    pos->pieces = (hr_count)pieces;
     pos->turn = HR_P0;
     pos->empty_count = board->cells;
-    pos->in_hand[HR_P0] = (uint8_t)pieces;
-    pos->in_hand[HR_P1] = (uint8_t)pieces;
+    pos->in_hand[HR_P0] = (hr_count)pieces;
+    pos->in_hand[HR_P1] = (hr_count)pieces;
     for (int c = 0; c < board->cells; c++)
         set_add(pos->empty, c);
     return HR_OK;
@@ -523,8 +528,11 @@ uint64_t hr_pos_hash(const hr_pos *pos)
 {
     int cells = 3 * pos->radius * (pos->radius + 1) + 1;
     int words = (cells + 63) / 64;
-    uint64_t h = mix64((uint64_t)pos->radius | (uint64_t)pos->pieces << 8 |
-                       (uint64_t)pos->turn << 16);
+    /* The high byte of the piece count, if any, goes above the turn. */
+    uint64_t h = mix64((uint64_t)pos->radius |
+                       (uint64_t)(pos->pieces & 0xFF) << 8 |
+                       (uint64_t)pos->turn << 16 |
+                       (uint64_t)(pos->pieces >> 8) << 24);
 
     /* The empty cells and the counters follow from these sets. */
     for (int w = 0; w < words; w++) {
@@ -580,7 +588,7 @@ bool hr_pos_random_action(const hr_board *board, const hr_pos *pos,
     hr_action action = sample(board, pos, rng);
     if (hr_action_type(action) == HR_SWEEP) {
         int cell = hr_action_cell(action);
-        const uint8_t *next = board->neighbor[cell];
+        const hr_count *next = board->neighbor[cell];
         if (!hr_set_has(pos->empty, next[hr_action_dir(action)])) {
             /* Report the blocked direction that hr_pos_actions() lists. */
             int d = 0;
@@ -842,8 +850,8 @@ hr_status hr_undo(hr_game *game)
             set_remove(pos->claimed[player], i);
             set_add(pos->empty, i);
         }
-        pos->empty_count = (uint8_t)(pos->empty_count + swept);
-        pos->score[player] = (uint8_t)(pos->score[player] - swept);
+        pos->empty_count = (hr_count)(pos->empty_count + swept);
+        pos->score[player] = (hr_count)(pos->score[player] - swept);
         pos->in_hand[player]--;
     }
 

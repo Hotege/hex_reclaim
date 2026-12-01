@@ -43,6 +43,15 @@ static hr_mcts_node arena[ARENA];
 /** @brief Transposition table shared by the tests. */
 static hr_mcts_entry entries[ENTRIES];
 
+/** @brief Most distinct moves of a position on a board of radius 8 or less. */
+#define MOVES_8 (6 * 217)
+
+/**
+ * @brief Size of a node array that soon runs full, but holds the moves of any
+ *        such position several times over.
+ */
+#define FEW_NODES (4 * (size_t)MOVES_8 + 1)
+
 /* ============================================================ Exact solver */
 
 /** @brief Base-2 logarithm of the size of the solver's hash table. */
@@ -378,7 +387,7 @@ static void test_advance(void)
         for (int round = 0; round < 10; round++) {
             size_t table = capacities[round % 5];
             int full = round >= 5;
-            size_t nodes = full ? 4 * (size_t)HR_MAX_MOVES + 1 : ARENA;
+            size_t nodes = full ? FEW_NODES : ARENA;
             hr_pos p;
             hr_mcts s;
             CHECK(hr_pos_init(&p, &b, sizes[k][1]) == HR_OK);
@@ -522,6 +531,15 @@ static void test_init(void)
     CHECK(hr_mcts_moves(&s, moves, 2) == 19);
     CHECK(moves[2].action == 999);
 
+    /* The same moves, one at a time. */
+    hr_mcts_move all[19];
+    CHECK(hr_mcts_moves(&s, all, 19) == 19);
+    for (size_t i = 0; i < 19; i++) {
+        hr_mcts_move one = hr_mcts_move_at(&s, i);
+        CHECK(one.action == all[i].action && one.visits == all[i].visits &&
+              one.wins == all[i].wins && one.proven == all[i].proven);
+    }
+
     /* A table is only accepted before the first iteration. */
     entries[0].key = 12345;
     memcpy(&before, &s, sizeof s);
@@ -620,7 +638,7 @@ static void test_trees(void)
             uint32_t done = hr_mcts_run(&s, 3000);
             CHECK(done == hr_mcts_iterations(&s));
             CHECK(done == 3000 || hr_mcts_proven(&s) != HR_NOBODY);
-            CHECK(s.used < ARENA - HR_MAX_MOVES);
+            CHECK(s.used < ARENA - MOVES_8);
             check_node(&s, 0, &p, 0, 0);
 
             /* A nearly full array stops the growth, not the search. */
@@ -673,7 +691,7 @@ static void test_decided_root(void)
  */
 static int same_results(const hr_mcts *x, const hr_mcts *y)
 {
-    hr_mcts_move a[HR_MAX_MOVES], b[HR_MAX_MOVES];
+    static hr_mcts_move a[HR_MAX_MOVES], b[HR_MAX_MOVES];
     size_t count = hr_mcts_moves(x, a, HR_MAX_MOVES);
     if (hr_mcts_moves(y, b, HR_MAX_MOVES) != count)
         return 0;
@@ -766,7 +784,7 @@ static void test_playout_choice(void)
     playout_calls = 0;
     CHECK(hr_mcts_run(&x, 2000) == 2000);
     CHECK(playout_calls == 2000);
-    hr_mcts_move moves[HR_MAX_MOVES];
+    static hr_mcts_move moves[HR_MAX_MOVES];
     size_t count = hr_mcts_moves(&x, moves, HR_MAX_MOVES);
     for (size_t i = 0; i < count; i++)
         CHECK(moves[i].wins == moves[i].visits);
@@ -830,7 +848,7 @@ static void test_shared_one_thread(void)
         CHECK(hr_board_init(&b, sizes[k][0]) == HR_OK);
         for (int round = 0; round < 8; round++) {
             size_t table = capacities[round % 4];
-            size_t nodes = round < 4 ? ARENA : 4 * (size_t)HR_MAX_MOVES + 1;
+            size_t nodes = round < 4 ? ARENA : FEW_NODES;
             hr_pos p;
             hr_mcts x, y;
             random_position(&b, &p, sizes[k][1], (int)hr_rng_below(&rng, 12),
@@ -994,7 +1012,7 @@ static void check_exact(const hr_board *b, const hr_pos *p, uint64_t seed,
             CHECK(hr_mcts_set_table(&s, entries, cap) == HR_OK);
         hr_mcts_run(&s, 2000000);
         CHECK(hr_mcts_proven(&s) == (hr_player)truth);
-        int full = s.used > ARENA - HR_MAX_MOVES;
+        int full = s.used > ARENA - MOVES_8;
         if (cap != 0)
             check_graph(&s, p, full, 1, cap == ENTRIES);
         else
@@ -1098,6 +1116,90 @@ static void test_against_random(void)
     CHECK(wins >= 38);
 }
 
+#if HR_MAX_RADIUS > 8
+/**
+ * @brief Tests searches on boards that only a larger ::HR_MAX_RADIUS allows,
+ *        with more than 255 cells and pieces and with actions and numbers of
+ *        moves that need more than 11 bits.
+ */
+static void test_large_boards(void)
+{
+    static const int radii[] = {HR_MAX_RADIUS < 10 ? 9 : 10, HR_MAX_RADIUS};
+    static const int pieces[] = {3, 300};
+    static hr_mcts_node second[ARENA];
+    static hr_mcts_entry other[ENTRIES];
+    static hr_mcts x, y;
+    static hr_board b;
+    hr_rng rng;
+    long shared = 0;
+    int widest = 0;
+    hr_rng_seed(&rng, 12);
+
+    for (int k = 0; k < 8; k++) {
+        int n = radii[k % 2], m = pieces[k / 2 % 2];
+        size_t table = k < 4 ? 0 : ENTRIES;
+        uint32_t budget = n <= 10 ? 3000 : 300;
+        hr_pos p;
+        CHECK(hr_board_init(&b, n) == HR_OK);
+        /* From the start, so that the root has many moves. */
+        random_position(&b, &p, m, k, &rng);
+        CHECK(hr_mcts_init(&x, &b, &p, arena, ARENA, (uint64_t)k) == HR_OK);
+        CHECK(hr_mcts_init(&y, &b, &p, second, ARENA, (uint64_t)k) == HR_OK);
+        if (table != 0) {
+            CHECK(hr_mcts_set_table(&x, entries, table) == HR_OK);
+            CHECK(hr_mcts_set_table(&y, other, table) == HR_OK);
+        }
+        CHECK(children_of(&x.nodes[0]) == hr_pos_actions(&b, &p, NULL, 0));
+        for (unsigned i = 0; i < children_of(&x.nodes[0]); i++) {
+            int a = hr_mcts_move_at(&x, i).action;
+            if (a > widest)
+                widest = a;
+        }
+
+        for (int ply = 0; ply < 4; ply++) {
+            CHECK(hr_mcts_run(&x, budget) == budget);
+            if (hr_mcts_shared_supported()) {
+                hr_rng own = y.rng;
+                CHECK(hr_mcts_run_shared(&y, &own, budget) == budget);
+                y.rng = own;
+                check_same_tree(&x, &y);
+            } else {
+                CHECK(hr_mcts_run(&y, budget) == budget);
+            }
+            advanced = ply > 0 ? 2 : 0;
+            if (table != 0)
+                check_graph(&x, &x.root, 1, 0, 0);
+            else
+                check_node(&x, 0, &x.root, 1, 0);
+
+            /*
+             * One of the moves of the root, often the recommended one. Few
+             * of all action codes are legal once the hands are empty.
+             */
+            uint32_t moves = (uint32_t)hr_mcts_moves(&x, NULL, 0);
+            hr_action a = hr_rng_below(&rng, 2)
+                              ? hr_mcts_best(&x).action
+                              : hr_mcts_move_at(&x, hr_rng_below(&rng, moves))
+                                    .action;
+            advance_and_compare(&x, a, &shared);
+            CHECK(hr_mcts_advance(&y, a) == HR_OK);
+            check_same_tree(&x, &y);
+            advanced = 1;
+            if (table != 0)
+                check_graph(&x, &x.root, 1, 0, 0);
+            else
+                check_node(&x, 0, &x.root, 1, 0);
+        }
+        advanced = 0;
+    }
+#if HR_MAX_RADIUS >= 10
+    CHECK(widest > 2047); /* a board of radius 9 has no such action */
+#else
+    (void)widest;
+#endif
+}
+#endif
+
 /**
  * @brief Runs all tests.
  *
@@ -1118,6 +1220,9 @@ int main(void)
     test_advance();
     test_advance_exact();
     test_shared_one_thread();
+#if HR_MAX_RADIUS > 8
+    test_large_boards();
+#endif
     test_against_random();
     printf("All search tests passed (%ld checks), "
            "sizeof(hr_mcts_node) = %zu bytes\n",

@@ -64,7 +64,7 @@ typedef struct {
     hr_board board;     /**< Copy of the board. */
     hr_solver_entry *table; /**< Table of the caller. */
     uint32_t buckets;       /**< Number of groups of four slots in use. */
-    uint8_t pieces;  /**< Pieces per player of the stored results; 0 if none. */
+    hr_count pieces; /**< Pieces per player of the stored results; 0 if none. */
     uint8_t stopped; /**< Non-zero once the limit has been reached. */
     /** Cells passed by a sweep over an empty board, per cell and direction. */
     uint32_t ray[HR_SOLVER_CELLS][HR_DIR_COUNT];

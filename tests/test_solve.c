@@ -525,6 +525,23 @@ static void test_piece_counts(void)
         CHECK(hr_solver_init(&other, &b, second_table, 4093) == HR_OK);
         CHECK(solved(&s, &p) == solved(&other, &p));
     }
+#if HR_MAX_PIECES > 255
+    /* Counts with the same low 8 bits are kept apart as well. */
+    for (int i = 0; i < 300; i++) {
+        hr_pos p;
+        if (!random_position(&b, &p, 1 + i % 3, 5 + i % 6, &rng))
+            continue;
+        for (int k = 0; k < 3; k++) { /* m, m + 256 and m again */
+            int more = k == 1 ? 256 : 0;
+            hr_pos q = p;
+            q.pieces = (hr_count)(q.pieces + more);
+            q.in_hand[0] = (hr_count)(q.in_hand[0] + more);
+            q.in_hand[1] = (hr_count)(q.in_hand[1] + more);
+            CHECK(hr_solver_init(&other, &b, second_table, 4093) == HR_OK);
+            CHECK(solved(&s, &q) == solved(&other, &q));
+        }
+    }
+#endif
 }
 
 /** @brief Compares winners with positions that the tree search proves. */

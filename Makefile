@@ -17,7 +17,15 @@ endif
 # Command that runs the tests, e.g. wine for a cross build.
 RUN     ?=
 
+# Largest board radius, if not the default of 8, for example MAX_RADIUS=20. Such
+# a build gets a directory of its own, because its objects fit no other build.
+MAX_RADIUS ?=
+ifneq ($(MAX_RADIUS),)
+CPPFLAGS += -DHR_MAX_RADIUS=$(MAX_RADIUS)
+BUILD := build/r$(MAX_RADIUS)
+else
 BUILD := build
+endif
 LIB   := $(BUILD)/libhexreclaim.a
 OBJS  := $(BUILD)/hexreclaim.o $(BUILD)/hexreclaim_mcts.o \
          $(BUILD)/hexreclaim_solve.o $(BUILD)/hexreclaim_parallel.o

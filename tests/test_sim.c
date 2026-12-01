@@ -140,7 +140,8 @@ static void test_pos_errors(void)
     CHECK(same(&p, &before));
 
     /* No padding, so positions can be compared and hashed as bytes. */
-    CHECK(sizeof(hr_pos) == 5 * HR_SET_WORDS * sizeof(uint64_t) + 8);
+    CHECK(sizeof(hr_pos) == 5 * HR_SET_WORDS * sizeof(uint64_t) +
+                                8 * sizeof(hr_count));
 
     CHECK(hr_pos_init(&p, &b, 1) == HR_OK);
     CHECK(hr_pos_to_move(&p) == HR_P0 && !hr_pos_is_over(&p));
@@ -210,8 +211,31 @@ static void test_transposition(void)
     CHECK(hr_pos_hash(&y) != h);
 }
 
-/** @brief Number of positions collected by test_hash(). */
-#define HASH_SAMPLES 300000
+/**
+ * @brief Number of radii whose random games are tested: all up to 8 and, in a
+ *        build for larger boards, radius 10 and the largest one.
+ */
+#define TESTED_RADII                                                         \
+    (HR_MAX_RADIUS == 8 ? 8 : HR_MAX_RADIUS <= 10 ? 9 : 10)
+
+/**
+ * @brief Gets one of the radii whose random games are tested.
+ *
+ * @param i Which one, from 0 to ::TESTED_RADII - 1.
+ * @return The radius.
+ */
+static int tested_radius(int i)
+{
+    if (i < 8)
+        return i + 1;
+    return i == TESTED_RADII - 1 ? HR_MAX_RADIUS : 10;
+}
+
+/**
+ * @brief Number of positions collected by test_hash(); fewer where they are
+ *        large.
+ */
+#define HASH_SAMPLES (HR_MAX_RADIUS == 8 ? 300000 : 40000)
 
 /** @brief A position with its hash. */
 typedef struct {
@@ -267,8 +291,9 @@ static void test_hash(void)
         hr_board b;
         hr_pos p;
         hr_action a;
-        CHECK(hr_board_init(&b, 1 + game % HR_MAX_RADIUS) == HR_OK);
-        CHECK(hr_pos_init(&p, &b, pieces[game / HR_MAX_RADIUS % 4]) == HR_OK);
+        int n = tested_radius(game % TESTED_RADII);
+        CHECK(hr_board_init(&b, n) == HR_OK);
+        CHECK(hr_pos_init(&p, &b, pieces[game / TESTED_RADII % 4]) == HR_OK);
         while (count < HASH_SAMPLES &&
                hr_pos_random_action(&b, &p, &rng, &a)) {
             CHECK(hr_pos_apply(&b, &p, a) == HR_OK);
@@ -342,19 +367,25 @@ static void check_invariants(const hr_board *b, const hr_pos *p)
 }
 
 /**
+ * @brief Largest board whose action lists test_mirrored_games() checks, as the
+ *        check takes time in proportion to the square of the number of moves.
+ */
+#define LISTED_CELLS (HR_MAX_CELLS < 331 ? HR_MAX_CELLS : 331)
+
+/**
  * @brief Checks hr_pos_actions() against the legal moves of the game.
  *
  * The actions must lead to pairwise different positions, and to exactly the set
  * of positions the legal moves lead to.
  *
- * @param g A game in progress.
+ * @param g A game in progress on a board of at most ::LISTED_CELLS cells.
  */
 static void check_action_list(const hr_game *g)
 {
     static hr_move moves[HR_MAX_MOVES];
-    static hr_pos after[HR_MAX_MOVES];
+    static hr_pos after[6 * LISTED_CELLS];
     static hr_action actions[HR_MAX_MOVES];
-    static char matched[HR_MAX_MOVES];
+    static char matched[6 * LISTED_CELLS];
     const hr_board *b = hr_game_board(g);
     const hr_pos *p = hr_game_position(g);
 
@@ -395,13 +426,18 @@ static void check_action_list(const hr_game *g)
 /** @brief Plays random games, mirroring each in a bare position. */
 static void test_mirrored_games(void)
 {
-    static const int pieces[] = {1, 2, 3, 5, 12, HR_MAX_PIECES};
+    static const int pieces[] = {1, 2, 3, 5, 12,
+#if HR_MAX_PIECES > 255
+                                 300,
+#endif
+                                 HR_MAX_PIECES};
     static hr_game g;
     static hr_action actions[HR_MAX_MOVES];
     hr_rng rng;
     hr_rng_seed(&rng, 12345);
 
-    for (int n = 1; n <= HR_MAX_RADIUS; n++) {
+    for (int s = 0; s < TESTED_RADII; s++) {
+        int n = tested_radius(s);
         int rounds = n <= 2 ? 100 : n <= 4 ? 10 : 1;
         for (size_t k = 0; k < sizeof pieces / sizeof pieces[0]; k++) {
             for (int round = 0; round < rounds; round++) {
@@ -416,7 +452,8 @@ static void test_mirrored_games(void)
                 hr_action a;
                 while (hr_pos_random_action(&b, &p, &rng, &a)) {
                     check_invariants(&b, &p);
-                    check_action_list(&g);
+                    if (b.cells <= LISTED_CELLS)
+                        check_action_list(&g);
 
                     size_t count =
                         hr_pos_actions(&b, &p, actions, HR_MAX_MOVES);
@@ -603,7 +640,12 @@ static void check_sweeping_distribution(const hr_board *b, const hr_pos *p,
 static void test_sampling(void)
 {
     static const int sizes[][2] = {{1, 2}, {2, 3}, {3, 6}, {4, 6}, {5, 12},
-                                   {8, 40}};
+                                   {8, 40},
+#if HR_MAX_RADIUS > 8
+                                   /* Counts that need more than 8 bits. */
+                                   {HR_MAX_RADIUS < 10 ? 9 : 10, 300},
+#endif
+    };
     hr_rng rng;
     hr_rng_seed(&rng, 777);
 
@@ -636,13 +678,19 @@ static void test_playout(void)
                                              hr_pos_sweeping_playout};
     static const action_fn pickers[] = {hr_pos_random_action,
                                         hr_pos_sweeping_action};
-    static const int pieces[] = {1, 3, 6, HR_MAX_PIECES};
+    static const int pieces[] = {1, 3, 6,
+#if HR_MAX_PIECES > 255
+                                 300,
+#endif
+                                 HR_MAX_PIECES};
 
-    for (int n = 1; n <= HR_MAX_RADIUS; n++) {
+    for (int s = 0; s < TESTED_RADII; s++) {
+        int n = tested_radius(s);
+        int runs = n <= 8 ? 600 : n <= 10 ? 60 : 4;
         hr_board b;
         CHECK(hr_board_init(&b, n) == HR_OK);
         for (size_t k = 0; k < sizeof pieces / sizeof pieces[0]; k++) {
-            for (int run = 0; run < 600; run++) {
+            for (int run = 0; run < runs; run++) {
                 int seed = run / 2;
                 hr_playout_fn playout = playouts[run % 2];
                 action_fn pick = pickers[run % 2];

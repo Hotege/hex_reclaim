@@ -34,6 +34,15 @@
               SW (-1,+1)   SE (0,+1)
    @endverbatim
  *
+ * @par Capacity
+ * Objects have a fixed size, set by the largest radius ::HR_MAX_RADIUS. It is 8
+ * unless the macro is defined otherwise, with an integer from 8 to 55, when the
+ * library is compiled. A larger value allows larger boards and more pieces, but
+ * makes boards, positions and games take more memory, whatever radius they are
+ * used with. The library and every file that includes this header must be
+ * compiled with the same value; a program that initializes a board or a game
+ * with another value fails to link.
+ *
  * @par Preconditions
  * Except for the init functions, every @p game, @p board and @p pos pointer
  * passed to the library must point to an object that the corresponding init
@@ -57,11 +66,39 @@ extern "C" {
  * @{
  */
 
-/** @brief Largest supported board radius. */
+/**
+ * @brief Largest supported board radius.
+ *
+ * Define it when compiling to change it: an integer literal from 8 to 55. The
+ * upper end is the largest radius whose actions fit in an ::hr_action.
+ */
+#ifndef HR_MAX_RADIUS
 #define HR_MAX_RADIUS 8
+#endif
 
-/** @brief Largest supported number of pieces per player (`m`). */
+#if HR_MAX_RADIUS < 8 || HR_MAX_RADIUS > 55
+#error "HR_MAX_RADIUS must be from 8 to 55"
+#endif
+
+#if HR_MAX_RADIUS == 8
+/**
+ * @brief A cell index, or a number of cells or pieces, as stored in a board or a
+ * position.
+ *
+ * 8 bits wide if ::HR_MAX_RADIUS is 8, and 16 bits wide if it is larger.
+ */
+typedef uint8_t hr_count;
+
+/**
+ * @brief Largest supported number of pieces per player (`m`).
+ *
+ * 255 if ::HR_MAX_RADIUS is 8, and 65535 if it is larger.
+ */
 #define HR_MAX_PIECES 255
+#else
+typedef uint16_t hr_count;
+#define HR_MAX_PIECES 65535
+#endif
 
 /** @brief Number of cells on a board of radius ::HR_MAX_RADIUS. */
 #define HR_MAX_CELLS (3 * HR_MAX_RADIUS * (HR_MAX_RADIUS + 1) + 1)
@@ -98,11 +135,28 @@ extern "C" {
  * @brief Cell index meaning "off the board".
  *
  * It is a valid argument of hr_set_has(), which returns `false` for it in every
- * cell set of a position.
+ * cell set of a position. It is 255 if ::HR_MAX_RADIUS is 8, and
+ * ::HR_MAX_CELLS if it is larger.
  */
+#if HR_MAX_RADIUS == 8
 #define HR_NO_CELL 255
+#else
+#define HR_NO_CELL HR_MAX_CELLS
+#endif
 
 /** @} */
+
+#if HR_MAX_RADIUS != 8
+/*
+ * The layout of the types depends on HR_MAX_RADIUS. Naming the two functions
+ * that every program has to call after it makes linking fail if a program and
+ * the library were compiled with different values.
+ */
+#define HR_LIMIT_PASTE_(name, radius) name##_max_radius_##radius
+#define HR_LIMIT_PASTE(name, radius) HR_LIMIT_PASTE_(name, radius)
+#define hr_board_init HR_LIMIT_PASTE(hr_board_init, HR_MAX_RADIUS)
+#define hr_init HR_LIMIT_PASTE(hr_init, HR_MAX_RADIUS)
+#endif
 
 /**
  * @name Basic types
@@ -193,14 +247,14 @@ typedef enum {
  */
 typedef struct {
     uint8_t radius; /**< Board radius `n`. */
-    uint8_t cells;  /**< Number of cells. */
+    hr_count cells; /**< Number of cells. */
     uint8_t words;  /**< Number of words of a cell set that can be non-zero. */
     /** Index of the adjacent cell per direction, or ::HR_NO_CELL. */
-    uint8_t neighbor[HR_MAX_CELLS][HR_DIR_COUNT];
+    hr_count neighbor[HR_MAX_CELLS][HR_DIR_COUNT];
     int8_t q[HR_MAX_CELLS]; /**< Column coordinate of each cell. */
     int8_t r[HR_MAX_CELLS]; /**< Row coordinate of each cell. */
     /** Index of the first cell of each row, starting with `r = -n`. */
-    uint8_t row_start[2 * HR_MAX_RADIUS + 1];
+    hr_count row_start[2 * HR_MAX_RADIUS + 1];
 } hr_board;
 
 /**
@@ -218,12 +272,12 @@ typedef struct {
     uint64_t empty[HR_SET_WORDS];      /**< Empty cells. */
     uint64_t piece[2][HR_SET_WORDS];   /**< Cells holding a piece, per player. */
     uint64_t claimed[2][HR_SET_WORDS]; /**< Claimed cells, per player. */
-    uint8_t radius;      /**< Board radius `n`. */
-    uint8_t pieces;      /**< Number of pieces per player `m`. */
-    uint8_t turn;        /**< Player whose turn it is. */
-    uint8_t empty_count; /**< Number of empty cells. */
-    uint8_t in_hand[2];  /**< Pieces in hand, per player. */
-    uint8_t score[2];    /**< Locked-in cells: claims plus pieces on board. */
+    hr_count radius;      /**< Board radius `n`. */
+    hr_count pieces;      /**< Number of pieces per player `m`. */
+    hr_count turn;        /**< Player whose turn it is. */
+    hr_count empty_count; /**< Number of empty cells. */
+    hr_count in_hand[2];  /**< Pieces in hand, per player. */
+    hr_count score[2];    /**< Locked-in cells: claims plus pieces on board. */
 } hr_pos;
 
 /**

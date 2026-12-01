@@ -49,7 +49,7 @@ static unsigned proof_in(const hr_mcts_node *node)
 /** @brief Gets the action that leads to a node. */
 static hr_action action_of(const hr_mcts_node *node)
 {
-    return hr_mcts_info_action(node->info);
+    return hr_mcts_node_action(node);
 }
 
 /**
@@ -60,9 +60,36 @@ static hr_action action_of(const hr_mcts_node *node)
 static void check_clean(const hr_mcts_node *node)
 {
     uint32_t used = HR_MCTS_INFO_CHILDREN |
-                    (3u << HR_MCTS_INFO_PROVEN_SHIFT) |
-                    (0x7FFu << HR_MCTS_INFO_ACTION_SHIFT);
+                    (3u << HR_MCTS_INFO_PROVEN_SHIFT) | HR_MCTS_INFO_ACTION;
     CHECK((node->info & ~used) == 0);
+}
+
+/**
+ * @brief Marks the actions of a position.
+ *
+ * Allocated, as arrays for all actions of the largest board would take a lot of
+ * stack in the recursions below with a large ::HR_MAX_RADIUS.
+ *
+ * @param b The board.
+ * @param p The position.
+ * @param[out] count Receives the number of actions.
+ * @return A byte per action code of the board, 1 for the actions of the
+ *         position and 0 for others; release it with free().
+ */
+static char *mark_actions(const hr_board *b, const hr_pos *p, size_t *count)
+{
+    size_t codes = (size_t)b->cells * HR_ACTIONS_PER_CELL;
+    hr_action *listed = malloc(codes * sizeof *listed);
+    char *seen = calloc(codes, 1);
+    if (listed == NULL || seen == NULL) {
+        fprintf(stderr, "Out of memory\n");
+        exit(1);
+    }
+    *count = hr_pos_actions(b, p, listed, codes);
+    for (size_t i = 0; i < *count; i++)
+        seen[listed[i]] = 1;
+    free(listed);
+    return seen;
 }
 
 /**
@@ -103,12 +130,9 @@ static void check_node(const hr_mcts *s, uint32_t index, const hr_pos *p,
         return;
     }
 
-    hr_action listed[HR_MAX_MOVES];
-    char seen[HR_ACTION_LIMIT] = {0};
-    size_t count = hr_pos_actions(&s->board, p, listed, HR_MAX_MOVES);
+    size_t count;
+    char *seen = mark_actions(&s->board, p, &count);
     CHECK(children_of(node) == count);
-    for (size_t i = 0; i < count; i++)
-        seen[listed[i]] = 1;
 
     long visits = 0, wins = 0;
     int any_win = 0, all_lost = 1;
@@ -117,7 +141,9 @@ static void check_node(const hr_mcts *s, uint32_t index, const hr_pos *p,
         const hr_mcts_node *child = &s->nodes[c];
         hr_pos next = *p;
 
-        CHECK(seen[action_of(child)] == 1); /* each action exactly once */
+        /* Each action exactly once. */
+        CHECK(hr_action_cell(action_of(child)) < s->board.cells &&
+              seen[action_of(child)] == 1);
         seen[action_of(child)] = 2;
         CHECK(hr_pos_apply(&s->board, &next, action_of(child)) == HR_OK);
         visits += child->visits;
@@ -126,6 +152,7 @@ static void check_node(const hr_mcts *s, uint32_t index, const hr_pos *p,
         all_lost &= proof_in(child) == 2u - (unsigned)mover;
         check_node(s, c, &next, full, exact);
     }
+    free(seen);
 
     /* Iterations that ended at this node, before it was expanded. */
     long own = (long)node->visits - visits;
@@ -188,6 +215,7 @@ typedef struct {
     long shared;        /**< Nodes found pointing to an already known block. */
     int full;           /**< As for check_node(). */
     int exact;          /**< As for check_node(). */
+    size_t room;        /**< Number of blocks that fit in @ref blocks. */
 } graph;
 
 /**
@@ -224,21 +252,21 @@ static void walk(graph *g, uint32_t index, const hr_pos *p)
     }
     CHECK(index == 0 || decided == HR_NOBODY);
 
-    hr_action listed[HR_MAX_MOVES];
-    char seen[HR_ACTION_LIMIT] = {0};
-    size_t count = hr_pos_actions(&s->board, p, listed, HR_MAX_MOVES);
+    size_t count;
+    char *seen = mark_actions(&s->board, p, &count);
     CHECK(children_of(node) == count);
-    for (size_t i = 0; i < count; i++)
-        seen[listed[i]] = 1;
 
     int any_win = 0, all_lost = 1;
     for (size_t i = 0; i < count; i++) {
         const hr_mcts_node *child = &s->nodes[node->first_child + i];
-        CHECK(seen[action_of(child)] == 1); /* each action exactly once */
+        /* Each action exactly once. */
+        CHECK(hr_action_cell(action_of(child)) < s->board.cells &&
+              seen[action_of(child)] == 1);
         seen[action_of(child)] = 2;
         any_win |= proof_in(child) == 1u + (unsigned)mover;
         all_lost &= proof_in(child) == 2u - (unsigned)mover;
     }
+    free(seen);
     /* An unproven node may not yet know what others proved about the block. */
     if (decided != HR_NOBODY)
         CHECK(proof_in(node) == 1u + (unsigned)decided);
@@ -248,6 +276,14 @@ static void walk(graph *g, uint32_t index, const hr_pos *p)
         CHECK(all_lost);
 
     if (g->block_of[node->first_child] == 0) {
+        if (g->used == g->room) {
+            g->room *= 2;
+            g->blocks = realloc(g->blocks, g->room * sizeof *g->blocks);
+            if (g->blocks == NULL) {
+                fprintf(stderr, "Out of memory\n");
+                exit(1);
+            }
+        }
         block_info *k = &g->blocks[g->used];
         memset(k, 0, sizeof *k);
         k->pos = *p;
@@ -316,9 +352,9 @@ static int by_key(const void *a, const void *b)
 static long check_graph(const hr_mcts *s, const hr_pos *p, int full,
                         int exact, int unique)
 {
-    graph g = {s, NULL, NULL, 0, 0, full, exact};
+    graph g = {s, NULL, NULL, 0, 0, full, exact, 64};
     g.block_of = calloc(s->used, sizeof *g.block_of);
-    g.blocks = malloc(s->used * sizeof *g.blocks);
+    g.blocks = malloc(g.room * sizeof *g.blocks);
     CHECK(g.block_of != NULL && g.blocks != NULL);
     walk(&g, 0, p);
 

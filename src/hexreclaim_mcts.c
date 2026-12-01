@@ -54,6 +54,13 @@
 #define TABLE_PROBES 8
 
 /**
+ * @brief Most levels of the tree that relearn() descends, as each takes the
+ *        stack space of a position. With the default ::HR_MAX_RADIUS this is
+ *        more than the moves of the longest game.
+ */
+#define RELEARN_DEPTH ((int)(262144 / sizeof(hr_pos)))
+
+/**
  * @brief hr_mcts_entry::first_child of a slot that a thread is writing. No
  *        block of children starts at this index.
  */
@@ -72,10 +79,14 @@
                                     visit count that the chain displaced. */
 /** @} */
 
-/* Fails to compile if the parts of hr_mcts_node::info became too narrow. */
-typedef char hr_mcts_fields_fit[(HR_ACTION_LIMIT <= 2048 &&
-                                 HR_MAX_MOVES <= HR_MCTS_INFO_CHILDREN)
-                                    ? 1 : -1];
+/* Fails to compile if the parts of a node became too narrow. */
+typedef char hr_mcts_children_fit[(HR_MAX_MOVES <= HR_MCTS_INFO_CHILDREN)
+                                      ? 1 : -1];
+#if HR_MAX_RADIUS == 8
+typedef char hr_mcts_actions_fit[(HR_ACTION_LIMIT - 1 <=
+                                  (HR_MCTS_INFO_ACTION >>
+                                   HR_MCTS_INFO_ACTION_SHIFT)) ? 1 : -1];
+#endif
 
 /*
  * Whether threads can share a search, and with which atomic operations: the
@@ -317,7 +328,46 @@ static inline unsigned proof_in(const hr_mcts_node *node, bool shared)
  */
 static inline hr_action action_of(const hr_mcts_node *node, bool shared)
 {
+#if HR_MAX_RADIUS == 8
     return hr_mcts_info_action(load(&node->info, shared));
+#else
+    /* Written before the node was published, and not changed after that. */
+    (void)shared;
+    return hr_mcts_node_action(node);
+#endif
+}
+
+/**
+ * @brief Makes a node stand for a move into a position not yet visited.
+ *
+ * @param node   A node that no other thread can see yet.
+ * @param action The move.
+ */
+static inline void init_node(hr_mcts_node *node, hr_action action)
+{
+    node->visits = 0;
+    node->wins = 0;
+    node->first_child = 0;
+#if HR_MAX_RADIUS == 8
+    node->info = (uint32_t)action << HR_MCTS_INFO_ACTION_SHIFT;
+#else
+    node->info = 0;
+    node->action = action;
+#endif
+}
+
+/**
+ * @brief Removes the action of a node that becomes the root.
+ *
+ * @param node The node.
+ */
+static inline void clear_action(hr_mcts_node *node)
+{
+#if HR_MAX_RADIUS == 8
+    node->info &= ~HR_MCTS_INFO_ACTION;
+#else
+    node->action = 0;
+#endif
 }
 
 /**
@@ -529,10 +579,7 @@ static bool expand(hr_mcts *search, hr_mcts_node *node, const hr_pos *pos,
     for (size_t left = count; left > 0; left--, child++) {
         size_t i = hr_rng_below(rng, (uint32_t)left);
 
-        child->visits = 0;
-        child->wins = 0;
-        child->first_child = 0;
-        child->info = (uint32_t)actions[i] << HR_MCTS_INFO_ACTION_SHIFT;
+        init_node(child, actions[i]);
         actions[i] = actions[left - 1];
     }
     node->first_child = first;
@@ -741,10 +788,7 @@ hr_status hr_mcts_init(hr_mcts *search, const hr_board *board,
     search->exploration = HR_MCTS_EXPLORATION;
     search->playout = hr_pos_sweeping_playout;
 
-    nodes[0].visits = 0;
-    nodes[0].wins = 0;
-    nodes[0].first_child = 0;
-    nodes[0].info = 0;
+    init_node(&nodes[0], 0);
     /* Cannot fail: the capacity was checked above. */
     expand(search, &nodes[0], &search->root, &search->rng, false);
 
@@ -904,14 +948,15 @@ static void compact(hr_mcts *search)
  * @brief Enters the expanded positions below a node into the table again.
  *
  * Marks the blocks it has seen. Every step down is a move of the game, which
- * bounds the depth.
+ * bounds the depth, and ::RELEARN_DEPTH bounds the stack on large boards.
  *
  * @param search The search, with a table.
  * @param node   A node.
  * @param pos    The position of the node.
+ * @param depth  Levels between the root and the node.
  */
 static void relearn(hr_mcts *search, const hr_mcts_node *node,
-                    const hr_pos *pos)
+                    const hr_pos *pos, int depth)
 {
     unsigned children = children_of(node, false);
     if (children == 0)
@@ -923,13 +968,13 @@ static void relearn(hr_mcts *search, const hr_mcts_node *node,
     child->info |= MARK_FIRST;
     record(search, node->first_child, children, pos, false);
 
-    for (unsigned i = 0; i < children; i++) {
+    for (unsigned i = 0; depth < RELEARN_DEPTH && i < children; i++) {
         if (children_of(&child[i], false) == 0)
             continue;
         hr_pos next = *pos;
         if (hr_pos_apply(&search->board, &next, action_of(&child[i], false)) ==
             HR_OK)
-            relearn(search, &child[i], &next);
+            relearn(search, &child[i], &next, depth + 1);
     }
 }
 
@@ -973,7 +1018,8 @@ hr_status hr_mcts_advance(hr_mcts *search, hr_action action)
      * of the blocked directions of a piece. The root has all of them.
      */
     const hr_mcts_node *root = &search->nodes[0];
-    hr_mcts_node kept = {0, 0, 0, 0}; /* a node not yet visited */
+    hr_mcts_node kept;
+    init_node(&kept, 0); /* a node not yet visited */
     for (unsigned i = 0; i < children_of(root, false); i++) {
         const hr_mcts_node *child = &search->nodes[root->first_child + i];
         hr_pos reached = search->root;
@@ -991,13 +1037,12 @@ hr_status hr_mcts_advance(hr_mcts *search, hr_action action)
 
     search->root = next;
     search->nodes[0] = kept;
-    search->nodes[0].info &=
-        ~((uint32_t)0x7FFu << HR_MCTS_INFO_ACTION_SHIFT);
+    clear_action(&search->nodes[0]);
     compact(search);
 
     if (search->table_size != 0) {
         memset(search->table, 0, search->table_size * sizeof *search->table);
-        relearn(search, &search->nodes[0], &search->root);
+        relearn(search, &search->nodes[0], &search->root, 0);
         for (uint32_t i = 0; i < search->used; i++)
             search->nodes[i].info &= ~HR_MCTS_INFO_MARKS;
     }
@@ -1109,6 +1154,11 @@ size_t hr_mcts_moves(const hr_mcts *search, hr_mcts_move *out, size_t cap)
     for (unsigned i = 0; out != NULL && i < children && i < cap; i++)
         out[i] = move_of(&search->nodes[root->first_child + i]);
     return children;
+}
+
+hr_mcts_move hr_mcts_move_at(const hr_mcts *search, size_t index)
+{
+    return move_of(&search->nodes[search->nodes[0].first_child + index]);
 }
 
 uint32_t hr_mcts_iterations(const hr_mcts *search)

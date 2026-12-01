@@ -42,6 +42,34 @@ On Windows the parallel module uses the threads of the system (Vista or later), 
 
 The Windows code was tested in 64-bit and 32-bit programs built with MinGW-w64 GCC 13 and run under Wine, not on Windows itself. The library has not been built with Microsoft's compiler yet.
 
+### Larger boards
+
+As built above, the library handles boards of radius up to 8 and up to 255 pieces per player. The limit is the macro `HR_MAX_RADIUS`, which may be set to any integer from 8 to 55 when the library is compiled; with more than 8, a player may have up to 65535 pieces.
+
+```sh
+make MAX_RADIUS=20                  # everything goes to build/r20
+./build/r20/play 20 300             # radius 20, 300 pieces per player
+cmake -S . -B build/cmake -DHEXRECLAIM_MAX_RADIUS=20
+```
+
+With Microsoft's compiler, add `/DHR_MAX_RADIUS=20`.
+
+- **One value everywhere.** Compile the library and every file that includes its headers with the same value, as the Makefile and CMake do. If they differ, a program that initializes a board or a game fails to link.
+- **Size.** Every object is as large as the largest board needs, whatever radius is in use, so pick the smallest value that will do:
+
+  | `HR_MAX_RADIUS` | 8 (default) | 20 | 55 |
+  |---|---|---|---|
+  | Cells of the largest board | 217 | 1261 | 9241 |
+  | `hr_pos` | 168 bytes | 816 bytes | 5.8 KB |
+  | `hr_board` | 1.8 KB | 18 KB | 130 KB |
+  | `hr_game` | 3.2 KB | 26 KB | 191 KB |
+  | Node of a search tree | 16 bytes | 20 bytes | 20 bytes |
+
+- **Speed.** On small boards, a build for larger ones does the same, move for move, at about the same speed: on radius 2, 5 and 8 on a 2-core cloud machine, random games and searches with limits of 20 and 55 differed from the default build by less than its timings vary, except that searches on radius 2 were up to about 25% slower.
+- **Stack.** With a larger value, running a search takes about 200 KB of stack and `hr_mcts_advance` about 300 KB.
+- **Search.** A large board has many moves, 1261 at the start with radius 20, and each random game on it is long. The same number of iterations, or the same time, therefore achieves far less than on a small board.
+- The exhaustive solver is limited to radius 2 either way.
+
 ## Two layers
 
 | Type | What it is | Use it for |
@@ -49,7 +77,7 @@ The Windows code was tested in 64-bit and 32-bit programs built with MinGW-w64 G
 | `hr_game` | Board, position and move history (about 3 KB) | Playing, recording, replaying, undoing |
 | `hr_board` + `hr_pos` | Fixed geometry of one radius, and a 168-byte position without history | Simulation and tree search |
 
-`hr_game` is built on the other two, so the rules are implemented once.
+`hr_game` is built on the other two, so the rules are implemented once. The sizes here and below are those of a build with the default limit, see [Larger boards](#larger-boards).
 
 ## Playing a game
 
@@ -154,13 +182,13 @@ int main(void)
 }
 ```
 
-- **Memory.** The tree lives in the node array given to `hr_mcts_init`, 16 bytes per node. Expanding a node adds one child per distinct action; searching from the start of a game with radius 2 to 5 takes about 3 to 15 nodes per iteration. When the array is full, the search goes on without growing the tree. `HR_MCTS_MIN_NODES` is large enough for any position, but a useful search wants far more.
+- **Memory.** The tree lives in the node array given to `hr_mcts_init`, 16 bytes per node (20 in a build for larger boards). Expanding a node adds one child per distinct action; searching from the start of a game with radius 2 to 5 takes about 3 to 15 nodes per iteration. When the array is full, the search goes on without growing the tree. `HR_MCTS_MIN_NODES` is large enough for any position, but a useful search wants far more.
 - **Transposition table.** Different move orders often reach the same position. `hr_mcts_set_table`, called before the first iteration, lets all of them share the position's children, so that what is learned and proven about its moves serves every path to it. One 16-byte entry for every four nodes is plenty, and clearing the table takes time in proportion to its size. See below for what to expect.
 - **Time limits.** `hr_mcts_run` may be called repeatedly: run small batches and check the clock in between.
 - **Proven results.** `hr_mcts_proven` returns the winner with best play once it is known, and the search then stops. The `proven` field of `hr_mcts_move` says the same about a single move.
-- **All moves.** `hr_mcts_moves` reports visits and wins of every distinct move of the searched position.
+- **All moves.** `hr_mcts_moves` reports visits and wins of every distinct move of the searched position, and `hr_mcts_move_at` one of them at a time.
 - **Threads.** `hr_mcts_run` uses one thread. [Parallel search](#parallel-search) puts several to work, on one tree or on separate ones.
-- **After a move.** `hr_mcts_advance` makes a move in the searched position and keeps the part of the tree below it, with its statistics and proofs; the other nodes become free again. Call it for every move made, of either side. It works within the node array and the table, and uses up to about 100 KB of stack. Starting over with `hr_mcts_init` is always possible too.
+- **After a move.** `hr_mcts_advance` makes a move in the searched position and keeps the part of the tree below it, with its statistics and proofs; the other nodes become free again. Call it for every move made, of either side. It works within the node array and the table, and uses up to about 100 KB of stack (300 KB in a build for larger boards). Starting over with `hr_mcts_init` is always possible too.
 - **Playouts.** The search judges positions with `hr_pos_sweeping_playout`. Set the field `playout` after initialization to use `hr_pos_playout` instead, or a function of your own with the same signature, for example to try another policy.
 - **Tuning.** The field `exploration` (default `HR_MCTS_EXPLORATION`, 0.35) may be changed after initialization.
 
@@ -307,7 +335,7 @@ for (int r = -n; r <= n; r++)
 | Actions | `hr_action_place` `hr_action_sweep` `hr_action_cell` `hr_action_type` `hr_action_dir` `hr_action_encode` `hr_action_decode` |
 | Simulation | `hr_pos_apply` `hr_pos_actions` `hr_pos_random_action` `hr_pos_playout` `hr_pos_sweeping_action` `hr_pos_sweeping_playout` |
 | Random numbers | `hr_rng_seed` `hr_rng_next` `hr_rng_below` |
-| Tree search | `hr_mcts_init` `hr_mcts_set_table` `hr_mcts_run` `hr_mcts_run_shared` `hr_mcts_shared_supported` `hr_mcts_advance` `hr_mcts_best` `hr_mcts_moves` `hr_mcts_iterations` `hr_mcts_proven` |
+| Tree search | `hr_mcts_init` `hr_mcts_set_table` `hr_mcts_run` `hr_mcts_run_shared` `hr_mcts_shared_supported` `hr_mcts_advance` `hr_mcts_best` `hr_mcts_moves` `hr_mcts_move_at` `hr_mcts_iterations` `hr_mcts_proven` |
 | Parallel | `hr_parallel_playouts` `hr_parallel_tree_run` `hr_parallel_run` `hr_parallel_best` `hr_parallel_moves` `hr_parallel_proven` |
 | Solver | `hr_solver_init` `hr_solver_winner` `hr_solver_score` |
 | Errors | `hr_status_str` |
@@ -318,13 +346,13 @@ See the comments in the headers under `include/` for the detailed contracts.
 
 The rules follow the design document (2026-11-26 version). The following are choices made at the library level:
 
-- `n` and `m` have not been decided yet, so both are runtime parameters: `1 <= n <= 8`, `1 <= m <= 255`.
+- `n` and `m` have not been decided yet, so both are runtime parameters: `1 <= n <= HR_MAX_RADIUS` and `1 <= m <= HR_MAX_PIECES`, by default 8 and 255 (see [Larger boards](#larger-boards)).
 - `HR_P0` always moves first. The caller decides who plays as P0.
 - When the game ends, cells holding a piece still read as `HR_PIECE_*`; they count toward the piece owner's score.
 - `hr_score` = claimed cells + pieces on the board. During the game it is a lower bound on that player's final score; once the game is over it is the final score.
 - Even if one player has locked in more than half of the cells, the game continues until no empty cell remains. Only `HR_PLAY_TO_DECIDED` playouts stop there.
 - When one piece is blocked in several directions, each of those directions is a legal move, and `hr_legal_moves` lists them separately.
-- Cell sets are bit sets of four 64-bit words. Boards of radius 4 or less (up to 61 cells) use only the first word and simulate fastest.
+- Cell sets are bit sets of 64-bit words, four with the default limit. Boards of radius 4 or less (up to 61 cells) use only the first word and simulate fastest.
 - GCC and Clang builtins are used where available, and so are the atomic intrinsics of Microsoft's compiler; define `HR_NO_BUILTINS` to build with portable C only. Threads then cannot share a search.
 
 ## Thread safety
@@ -333,7 +361,7 @@ Separate `hr_game` and `hr_pos` objects are independent of each other, and any n
 
 ## Tests
 
-- `tests/test_hexreclaim.c` contains test cases for each rule, plus differential testing over 4152 random games with radius 1–8: every move is compared against a separately written naive model, and after each game ends, replay and step-by-step undo are checked.
+- `tests/test_hexreclaim.c` contains test cases for each rule, plus differential testing over 4152 random games with radius 1–8: every move is compared against a separately written naive model, and after each game ends, replay and step-by-step undo are checked. In a build for larger boards, the tests also play and search some of those, checking the largest ones less often than after every move.
 - `tests/test_sim.c` tests the simulation layer: the cell sets stay consistent, actions lead to exactly the positions the legal moves lead to, sampled moves of both policies follow the documented distributions, playouts agree with move-by-move play in both stopping modes, and the position hash spreads well and separates the positions of many random games.
 - `tests/test_mcts.c` tests the tree search: visit counts, win counts and proofs are consistent throughout the tree; proven results agree with an exhaustive solver on the radius-1 board and on radius-2 endgames; with a transposition table only equal positions share children; searches are reproducible and play out games as told; after a move, exactly the part of the tree below the new position survives; one thread sharing a search grows the same tree as `hr_mcts_run`; and the search beats random play.
 - `tests/test_solve.c` tests the exhaustive solver against a plain search of every line, on all of radius 1 and on radius-2 endgames, and checks its results against each other, under symmetry and against the tree search. It runs for about a minute.

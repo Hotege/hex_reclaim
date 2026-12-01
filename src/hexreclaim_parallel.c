@@ -37,6 +37,9 @@
 /** @brief Iterations a thread of a shared search takes on at a time. */
 #define PORTION 64
 
+/** @brief Number of actions whose statistics are added up in one pass. */
+#define WINDOW 2048
+
 /* ================================================================== System */
 
 #ifdef _WIN32
@@ -413,90 +416,110 @@ hr_status hr_parallel_run(hr_mcts *searches, size_t count, uint32_t iterations)
 }
 
 /**
- * @brief Adds up the statistics of the root moves of several searches.
+ * @brief Adds up the statistics of those root moves of several searches whose
+ *        actions lie in a window.
+ *
+ * The moves are taken window by window, as a buffer for all of them would be
+ * large with a large ::HR_MAX_RADIUS.
  *
  * @param      searches The searches.
  * @param      count    Number of searches.
- * @param[out] total    Receives the moves by increasing action.
+ * @param      first    First action of the window.
+ * @param[out] total    Receives the moves of the window by increasing action.
  * @return The number of moves.
  */
-static size_t add_up(const hr_mcts *searches, size_t count,
-                     hr_mcts_move total[HR_MAX_MOVES])
+static size_t add_up(const hr_mcts *searches, size_t count, size_t first,
+                     hr_mcts_move total[WINDOW])
 {
-    /* 1 + the place of each action in the list; 0 if not yet listed. */
-    uint16_t place[HR_ACTION_LIMIT];
-    hr_mcts_move one[HR_MAX_MOVES];
-    size_t listed = 0;
+    /* Move of action first + k in total[k], if it has been seen. */
+    bool seen[WINDOW];
 
-    memset(place, 0, sizeof place);
+    memset(seen, 0, sizeof seen);
     for (size_t i = 0; i < count; i++) {
-        size_t moves = hr_mcts_moves(&searches[i], one, HR_MAX_MOVES);
+        size_t moves = hr_mcts_moves(&searches[i], NULL, 0);
         for (size_t k = 0; k < moves; k++) {
-            hr_action a = one[k].action;
-            if (place[a] == 0) {
-                if (listed == HR_MAX_MOVES)
-                    continue; /* cannot happen with equal positions */
-                total[listed] = one[k];
-                place[a] = (uint16_t)++listed;
+            hr_mcts_move one = hr_mcts_move_at(&searches[i], k);
+            /* Actions before the window wrap around to large values. */
+            size_t slot = (size_t)one.action - first;
+            if (slot >= WINDOW)
+                continue;
+            if (!seen[slot]) {
+                total[slot] = one;
+                seen[slot] = true;
                 continue;
             }
-            hr_mcts_move *m = &total[place[a] - 1];
-            m->visits = one[k].visits > UINT32_MAX - m->visits
+            hr_mcts_move *m = &total[slot];
+            m->visits = one.visits > UINT32_MAX - m->visits
                             ? UINT32_MAX
-                            : m->visits + one[k].visits;
-            m->wins = one[k].wins > UINT32_MAX - m->wins
-                          ? UINT32_MAX
-                          : m->wins + one[k].wins;
-            if (one[k].proven != HR_NOBODY)
-                m->proven = one[k].proven;
+                            : m->visits + one.visits;
+            m->wins = one.wins > UINT32_MAX - m->wins ? UINT32_MAX
+                                                       : m->wins + one.wins;
+            if (one.proven != HR_NOBODY)
+                m->proven = one.proven;
         }
     }
 
-    /* Order the list by action, using the places noted above. */
-    hr_mcts_move sorted[HR_MAX_MOVES];
+    /* Close the gaps. A move never moves up, so none is overwritten. */
     size_t n = 0;
-    for (size_t a = 0; a < HR_ACTION_LIMIT; a++) {
-        if (place[a] != 0)
-            sorted[n++] = total[place[a] - 1];
+    for (size_t slot = 0; slot < WINDOW; slot++) {
+        if (seen[slot])
+            total[n++] = total[slot];
     }
-    memcpy(total, sorted, n * sizeof *total);
     return n;
+}
+
+/**
+ * @brief Gets the number of action codes of the board of a search.
+ *
+ * @param search The search.
+ * @return One more than the largest action.
+ */
+static size_t action_codes(const hr_mcts *search)
+{
+    return (size_t)search->board.cells * HR_ACTIONS_PER_CELL;
 }
 
 size_t hr_parallel_moves(const hr_mcts *searches, size_t count,
                          hr_mcts_move *out, size_t cap)
 {
-    hr_mcts_move total[HR_MAX_MOVES];
-    size_t moves = add_up(searches, count, total);
+    hr_mcts_move window[WINDOW];
+    size_t total = 0;
 
-    for (size_t i = 0; out != NULL && i < moves && i < cap; i++)
-        out[i] = total[i];
-    return moves;
+    for (size_t first = 0; first < action_codes(searches); first += WINDOW) {
+        size_t moves = add_up(searches, count, first, window);
+        for (size_t i = 0; i < moves; i++, total++) {
+            if (out != NULL && total < cap)
+                out[total] = window[i];
+        }
+    }
+    return total;
 }
 
 hr_mcts_move hr_parallel_best(const hr_mcts *searches, size_t count)
 {
-    hr_mcts_move total[HR_MAX_MOVES];
-    size_t moves = add_up(searches, count, total);
+    hr_mcts_move window[WINDOW];
+    hr_mcts_move best = {0, 0, 0, HR_NOBODY};
     hr_player mover = (hr_player)searches[0].root.turn;
-    size_t best = 0;
     int best_rank = -1;
 
-    for (size_t i = 0; i < moves; i++) {
-        /* 2: proven win, 1: open, 0: proven loss. */
-        int rank = total[i].proven == HR_NOBODY ? 1
-                   : total[i].proven == mover   ? 2
-                                                : 0;
-        if (rank > best_rank ||
-            (rank == best_rank &&
-             (total[i].visits > total[best].visits ||
-              (total[i].visits == total[best].visits &&
-               total[i].wins > total[best].wins)))) {
-            best_rank = rank;
-            best = i;
+    for (size_t first = 0; first < action_codes(searches); first += WINDOW) {
+        size_t moves = add_up(searches, count, first, window);
+        for (size_t i = 0; i < moves; i++) {
+            /* 2: proven win, 1: open, 0: proven loss. */
+            int rank = window[i].proven == HR_NOBODY ? 1
+                       : window[i].proven == mover   ? 2
+                                                     : 0;
+            if (rank > best_rank ||
+                (rank == best_rank &&
+                 (window[i].visits > best.visits ||
+                  (window[i].visits == best.visits &&
+                   window[i].wins > best.wins)))) {
+                best_rank = rank;
+                best = window[i];
+            }
         }
     }
-    return total[best];
+    return best;
 }
 
 hr_player hr_parallel_proven(const hr_mcts *searches, size_t count)

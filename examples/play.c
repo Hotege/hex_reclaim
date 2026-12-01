@@ -15,7 +15,8 @@
 #include <string.h>
 #include <time.h>
 
-/** @brief Nodes of the computer's search tree (64 MiB). */
+/** @brief Nodes of the computer's search tree (64 MiB, or 80 MiB if
+    ::HR_MAX_RADIUS is larger than 8). */
 #define SEARCH_NODES (1u << 22)
 
 /** @brief Entries of the computer's transposition table (16 MiB). */
@@ -57,12 +58,13 @@ static char symbol(hr_cell cell)
 static void print_state(const hr_game *g)
 {
     int n = hr_radius(g);
+    int width = n < 10 ? 2 : 3; /* room for the row numbers, sign included */
 
     putchar('\n');
     for (int r = -n; r <= n; r++) {
         int first = r < 0 ? -n - r : -n;
         int last = r < 0 ? n : n - r;
-        printf("r=%2d  %*s", r, abs(r), "");
+        printf("r=%*d  %*s", width, r, abs(r), "");
         for (int q = first; q <= last; q++) {
             hr_coord c = {q, r};
             printf("%c ", symbol(hr_cell_at(g, c)));

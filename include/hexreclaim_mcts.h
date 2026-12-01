@@ -55,15 +55,22 @@ typedef struct {
     uint32_t wins;        /**< Those won by the player who moved into it. */
     uint32_t first_child; /**< Index of the first child. */
     uint32_t info;        /**< The rest, in the parts listed below. */
+#if HR_MAX_RADIUS != 8
+    uint32_t action;      /**< Action leading to the node. */
+#endif
 } hr_mcts_node;
 
 /**
  * @name Parts of hr_mcts_node::info
  *
  * For internal use, like the members of a node. They share one word so that
- * threads of a shared search can read and change them as one.
+ * threads of a shared search can read and change them as one. If
+ * ::HR_MAX_RADIUS is larger than 8, the counts and actions are too wide for
+ * that: the action then has a member of its own, which makes a node 20 bytes
+ * instead of 16.
  * @{
  */
+#if HR_MAX_RADIUS == 8
 /** @brief Bits 0 to 10: number of children; 0 if not expanded. */
 #define HR_MCTS_INFO_CHILDREN 0x000007FFu
 /** @brief Bits 11 and 12: 0, or 1 + the player proven to win. */
@@ -72,6 +79,18 @@ typedef struct {
 #define HR_MCTS_INFO_BUSY 0x00002000u
 /** @brief Bits 16 to 26: action leading to the node. */
 #define HR_MCTS_INFO_ACTION_SHIFT 16
+/** @brief The bits that hold the action. */
+#define HR_MCTS_INFO_ACTION (0x7FFu << HR_MCTS_INFO_ACTION_SHIFT)
+#else
+/** @brief Bits 0 to 15: number of children; 0 if not expanded. */
+#define HR_MCTS_INFO_CHILDREN 0x0000FFFFu
+/** @brief Bits 16 and 17: 0, or 1 + the player proven to win. */
+#define HR_MCTS_INFO_PROVEN_SHIFT 16
+/** @brief Bit 18: a thread is giving the node its children. */
+#define HR_MCTS_INFO_BUSY 0x00040000u
+/** @brief No bits hold the action: it is hr_mcts_node::action. */
+#define HR_MCTS_INFO_ACTION 0u
+#endif
 /** @brief Bits 28 to 31: used by hr_mcts_advance(); else 0. */
 #define HR_MCTS_INFO_MARKS 0xF0000000u
 
@@ -87,10 +106,23 @@ static inline unsigned hr_mcts_info_proven(uint32_t info)
     return (info >> HR_MCTS_INFO_PROVEN_SHIFT) & 3u;
 }
 
+#if HR_MAX_RADIUS == 8
 /** @brief Gets the action from hr_mcts_node::info. */
 static inline hr_action hr_mcts_info_action(uint32_t info)
 {
-    return (hr_action)((info >> HR_MCTS_INFO_ACTION_SHIFT) & 0x7FFu);
+    return (hr_action)((info & HR_MCTS_INFO_ACTION) >>
+                       HR_MCTS_INFO_ACTION_SHIFT);
+}
+#endif
+
+/** @brief Gets the action that leads to a node. */
+static inline hr_action hr_mcts_node_action(const hr_mcts_node *node)
+{
+#if HR_MAX_RADIUS == 8
+    return hr_mcts_info_action(node->info);
+#else
+    return (hr_action)node->action;
+#endif
 }
 /** @} */
 
@@ -222,8 +254,10 @@ hr_status hr_mcts_set_table(hr_mcts *search, hr_mcts_entry *table,
  *
  * The call takes time in proportion to the number of nodes in use and, with a
  * transposition table, to the size of the table, which is rebuilt. It needs up
- * to about 100 KB of stack. The exploration constant and the random generator
- * are not changed.
+ * to about 100 KB of stack, or about 300 KB if ::HR_MAX_RADIUS is larger than
+ * 8. Positions deeper in the tree than that stack allows, which only large
+ * boards have, are not entered into the table again. The exploration constant
+ * and the random generator are not changed.
  *
  * @param search The search.
  * @param action A move of the player to move in the searched position.
@@ -320,6 +354,19 @@ hr_mcts_move hr_mcts_best(const hr_mcts *search);
  * @return The total number of moves, which may exceed @p cap.
  */
 size_t hr_mcts_moves(const hr_mcts *search, hr_mcts_move *out, size_t cap);
+
+/**
+ * @brief Gets the statistics of one move of the root position.
+ *
+ * Reads the moves of hr_mcts_moves(), in the same order, one at a time, without
+ * a buffer for all of them.
+ *
+ * @param search The search.
+ * @param index  Which move; less than the number that hr_mcts_moves() returns.
+ *               It is not checked.
+ * @return The statistics of the move.
+ */
+hr_mcts_move hr_mcts_move_at(const hr_mcts *search, size_t index);
 
 /**
  * @brief Gets the number of iterations that went through the searched position.

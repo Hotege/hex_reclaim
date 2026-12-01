@@ -4,6 +4,9 @@
 #   cmake --build build/cmake
 #   ctest --test-dir build/cmake         (CMake 3.20 or later)
 #
+# For boards larger than radius 8, add -DHEXRECLAIM_MAX_RADIUS=20, say, to the
+# first command, see the README.
+#
 # With a multi-configuration generator, such as that of Visual Studio, add
 # --config Release to the second command and -C Release to the third.
 #
@@ -27,6 +30,8 @@ option(HEXRECLAIM_BUILD_EXAMPLES "Build the example programs"
   ${HEXRECLAIM_TOP_LEVEL})
 option(HEXRECLAIM_BUILD_TESTS "Build the test programs"
   ${HEXRECLAIM_TOP_LEVEL})
+set(HEXRECLAIM_MAX_RADIUS "" CACHE STRING
+  "Largest board radius, 8 to 55; empty for the default of 8")
 
 # Without optimization the tests take far longer.
 if(HEXRECLAIM_TOP_LEVEL AND NOT CMAKE_CONFIGURATION_TYPES
@@ -52,6 +57,11 @@ add_library(hexreclaim::hexreclaim ALIAS hexreclaim)
 target_include_directories(hexreclaim PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(hexreclaim PUBLIC c_std_99)
+# PUBLIC: what includes the headers must agree with the library.
+if(NOT HEXRECLAIM_MAX_RADIUS STREQUAL "")
+  target_compile_definitions(hexreclaim PUBLIC
+    HR_MAX_RADIUS=${HEXRECLAIM_MAX_RADIUS})
+endif()
 
 # Needed by the tree search only. Microsoft's toolchain has no separate math
 # library.

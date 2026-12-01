@@ -64,6 +64,13 @@ static int solve(const hr_board *b, const hr_pos *p)
 #define NODES (1u << 18)
 /** @brief Table entries of each search. */
 #define ENTRIES (1u << 16)
+/** @brief Most distinct moves of a position on a board of radius 8 or less. */
+#define MOVES_8 (6 * 217)
+/**
+ * @brief Size of a node array that soon runs full, but holds the moves of any
+ *        such position several times over.
+ */
+#define FEW_NODES (4 * (size_t)MOVES_8 + 1)
 
 /** @brief Node arrays of the searches run side by side. */
 static hr_mcts_node nodes[SEARCHES][NODES];
@@ -197,7 +204,7 @@ static void check_sums(const hr_mcts *s, size_t count)
 {
     static uint64_t visits[HR_ACTION_LIMIT], wins[HR_ACTION_LIMIT];
     static int proven[HR_ACTION_LIMIT];
-    hr_mcts_move one[HR_MAX_MOVES], total[HR_MAX_MOVES];
+    static hr_mcts_move one[HR_MAX_MOVES], total[HR_MAX_MOVES];
     size_t moves = hr_mcts_moves(&s[0], NULL, 0);
 
     memset(visits, 0, sizeof visits);
@@ -383,7 +390,7 @@ static void test_ranking(void)
             if (action_of(&child[k]) == avoid)
                 child[k].visits = child[k].wins = UINT32_MAX - 5;
     }
-    hr_mcts_move all[HR_MAX_MOVES];
+    static hr_mcts_move all[HR_MAX_MOVES];
     size_t count = hr_parallel_moves(s, 2, all, HR_MAX_MOVES);
     int found = 0;
     for (size_t k = 0; k < count; k++) {
@@ -523,8 +530,7 @@ static void test_tree_games(void)
             size_t table = capacities[round % 5];
             unsigned count = threads[(round / 2 + (int)k) % 5];
             /* Large node arrays, and ones that run out. */
-            size_t size = round % 4 < 2 ? NODES
-                                        : 4 * (size_t)HR_MAX_MOVES + 1;
+            size_t size = round % 4 < 2 ? NODES : FEW_NODES;
             int full = 0;
             hr_pos p;
             random_position(&b, &p, sizes[k][1],
@@ -543,7 +549,7 @@ static void test_tree_games(void)
                 else
                     CHECK(hr_mcts_iterations(&s) <= before + budget);
                 CHECK(s.used <= s.capacity);
-                full |= s.used + HR_MAX_MOVES > s.capacity;
+                full |= s.used + MOVES_8 > s.capacity;
                 runs++;
 
                 threaded = 1;
@@ -562,7 +568,7 @@ static void test_tree_games(void)
                 if (hr_pos_is_over(&next))
                     break;
                 CHECK(hr_mcts_advance(&s, a) == HR_OK);
-                full |= s.used + HR_MAX_MOVES > s.capacity;
+                full |= s.used + MOVES_8 > s.capacity;
                 advanced = 1;
                 if (table != 0)
                     check_graph(&s, &s.root, full, 0, 0);
@@ -616,7 +622,7 @@ static void test_tree_proofs(void)
 
                 int truth = solve(&b, &p);
                 CHECK(hr_mcts_proven(&s) == (hr_player)truth);
-                int full = s.used + HR_MAX_MOVES > s.capacity;
+                int full = s.used + MOVES_8 > s.capacity;
                 threaded = 1;
                 if (table != 0)
                     check_graph(&s, &p, full, 1, 0);
@@ -641,6 +647,51 @@ static void test_tree_proofs(void)
     CHECK(won > 60 && lost > 30);
 }
 
+#if HR_MAX_RADIUS > 8
+/**
+ * @brief Tests searches side by side and shared ones on boards that only a
+ *        larger ::HR_MAX_RADIUS allows. Their moves are added up in several
+ *        windows of actions.
+ */
+static void test_large_boards(void)
+{
+    static const int radii[] = {HR_MAX_RADIUS < 10 ? 9 : 10, HR_MAX_RADIUS};
+    static hr_mcts s[3], shared;
+    static hr_board b;
+
+    for (int k = 0; k < 2; k++) {
+        hr_pos p;
+        CHECK(hr_board_init(&b, radii[k]) == HR_OK);
+        CHECK(hr_pos_init(&p, &b, 300) == HR_OK);
+        start(s, 3, &b, &p, 1);
+        for (int ply = 0; ply < 3; ply++) {
+            CHECK(hr_parallel_run(s, 3, 500) == HR_OK);
+            check_sums(s, 3);
+            hr_action a = hr_parallel_best(s, 3).action;
+            for (size_t i = 0; i < 3; i++)
+                CHECK(hr_mcts_advance(&s[i], a) == HR_OK);
+        }
+
+        CHECK(hr_mcts_init(&shared, &b, &p, &nodes[0][0],
+                           (size_t)SEARCHES * NODES, 1) == HR_OK);
+        CHECK(hr_mcts_set_table(&shared, tables[0], ENTRIES) == HR_OK);
+        for (int ply = 0; ply < 3; ply++) {
+            CHECK(hr_parallel_tree_run(&shared, 4, radii[k] <= 10 ? 3000
+                                                                  : 400) ==
+                  HR_OK);
+            threaded = 1;
+            advanced = ply > 0 ? 2 : 0;
+            check_graph(&shared, &shared.root, 1, 0, 0);
+            CHECK(hr_mcts_advance(&shared, hr_mcts_best(&shared).action) ==
+                  HR_OK);
+            advanced = 1;
+            check_graph(&shared, &shared.root, 1, 0, 0);
+        }
+        threaded = advanced = 0;
+    }
+}
+#endif
+
 /**
  * @brief Runs all tests.
  *
@@ -657,6 +708,9 @@ int main(void)
     test_tree_one_thread();
     test_tree_games();
     test_tree_proofs();
+#if HR_MAX_RADIUS > 8
+    test_large_boards();
+#endif
     printf("All parallel tests passed (%ld checks)\n", checks);
     return 0;
 }

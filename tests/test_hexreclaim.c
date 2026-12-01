@@ -5,6 +5,7 @@
  * Contains a case for each rule, plus randomized differential testing against a
  * naive reference model. The model implements the rules separately: it uses no
  * sentinels and no incremental counters, and rescans the whole board each time.
+ * With an ::HR_MAX_RADIUS larger than 8, games on larger boards are tested too.
  */
 #include "hexreclaim.h"
 
@@ -63,11 +64,12 @@ static void test_init(void)
 
     const int sizes[] = {7, 19, 37, 61, 91, 127, 169, 217};
     for (int n = 1; n <= HR_MAX_RADIUS; n++) {
+        int size = n <= 8 ? sizes[n - 1] : 3 * n * (n + 1) + 1;
         CHECK(hr_init(&g, n, 3) == HR_OK);
         CHECK(hr_radius(&g) == n);
         CHECK(hr_pieces_per_player(&g) == 3);
-        CHECK(hr_cell_count(&g) == sizes[n - 1]);
-        CHECK(hr_empty_count(&g) == sizes[n - 1]);
+        CHECK(hr_cell_count(&g) == size);
+        CHECK(hr_empty_count(&g) == size);
         CHECK(hr_to_move(&g) == HR_P0);
         CHECK(!hr_is_over(&g));
         CHECK(hr_winner(&g) == HR_NOBODY);
@@ -90,7 +92,7 @@ static void test_init(void)
                 } else {
                     CHECK(hr_cell_at(&g, at(q, r)) == HR_OFF_BOARD);
                 }
-        CHECK(count == sizes[n - 1]);
+        CHECK(count == size);
     }
 }
 
@@ -510,6 +512,12 @@ static hr_move choose(const hr_game *g, int long_game)
 }
 
 /**
+ * @brief Games on boards of up to this many cells, those of radius 10, are
+ *        verified after every move, larger ones at intervals.
+ */
+#define EVERY_MOVE_CELLS 331
+
+/**
  * @brief Plays one random game and verifies it, including replay and undo.
  *
  * @param n Board radius.
@@ -519,7 +527,6 @@ static hr_move choose(const hr_game *g, int long_game)
  */
 static int play_random_game(int n, int m, int long_game)
 {
-    static hr_game snapshots[HR_MAX_PLIES + 1];
     hr_game g, replay;
     model x;
 
@@ -529,16 +536,28 @@ static int play_random_game(int n, int m, int long_game)
     CHECK(hr_init(&g, n, m) == HR_OK);
     compare(&g, &x);
 
+    /* The game is compared and kept after every `every`th move. */
+    int cells = hr_cell_count(&g);
+    int every = cells <= EVERY_MOVE_CELLS ? 1 : cells / 64;
+    hr_game *snapshots =
+        malloc((size_t)(2 * cells / every + 1) * sizeof *snapshots);
+    if (snapshots == NULL) {
+        fprintf(stderr, "Out of memory\n");
+        exit(1);
+    }
+
     int plies = 0;
     while (!hr_is_over(&g)) {
-        memcpy(&snapshots[plies], &g, sizeof g);
+        if (plies % every == 0)
+            memcpy(&snapshots[plies / every], &g, sizeof g);
         hr_move mv = choose(&g, long_game);
         CHECK(hr_apply(&g, mv) == HR_OK);
         m_apply(&x, mv);
-        compare(&g, &x);
         plies++;
+        if (plies % every == 0 || hr_is_over(&g))
+            compare(&g, &x);
         CHECK(hr_ply(&g) == plies);
-        CHECK(plies <= 2 * hr_cell_count(&g) - 1);
+        CHECK(plies <= 2 * cells - 1);
     }
 
     /* Replaying the history must lead to the same state. */
@@ -550,23 +569,50 @@ static int play_random_game(int n, int m, int long_game)
     }
     CHECK(memcmp(&replay, &g, sizeof g) == 0);
 
-    /* Undo back to the start; every step must match its snapshot. */
+    /* Undo back to the start; every step kept must match its snapshot. */
     for (int i = plies - 1; i >= 0; i--) {
         CHECK(hr_undo(&g) == HR_OK);
-        CHECK(memcmp(&g, &snapshots[i], sizeof g) == 0);
+        if (i % every == 0)
+            CHECK(memcmp(&g, &snapshots[i / every], sizeof g) == 0);
     }
     CHECK(hr_undo(&g) == HR_ERR_NO_HISTORY);
+    free(snapshots);
     return plies;
+}
+
+/**
+ * @brief Number of radii whose random games are tested: all up to 8 and, in a
+ *        build for larger boards, radius 10 and the largest one.
+ */
+#define TESTED_RADII                                                         \
+    (HR_MAX_RADIUS == 8 ? 8 : HR_MAX_RADIUS <= 10 ? 9 : 10)
+
+/**
+ * @brief Gets one of the radii whose random games are tested.
+ *
+ * @param i Which one, from 0 to ::TESTED_RADII - 1.
+ * @return The radius.
+ */
+static int tested_radius(int i)
+{
+    if (i < 8)
+        return i + 1;
+    return i == TESTED_RADII - 1 ? HR_MAX_RADIUS : 10;
 }
 
 /** @brief Runs the differential tests over a range of radii and piece counts. */
 static void test_random_games(void)
 {
-    static const int pieces[] = {1, 2, 3, 5, 12, HR_MAX_PIECES};
+    static const int pieces[] = {1, 2, 3, 5, 12,
+#if HR_MAX_PIECES > 255
+                                 300,
+#endif
+                                 HR_MAX_PIECES};
     int games = 0, longest = 0;
 
-    for (int n = 1; n <= HR_MAX_RADIUS; n++) {
-        int rounds = n <= 2 ? 300 : n <= 4 ? 40 : 3;
+    for (int s = 0; s < TESTED_RADII; s++) {
+        int n = tested_radius(s);
+        int rounds = n <= 2 ? 300 : n <= 4 ? 40 : n <= 8 ? 3 : n <= 10 ? 2 : 1;
         for (size_t k = 0; k < sizeof pieces / sizeof pieces[0]; k++) {
             for (int i = 0; i < rounds; i++) {
                 int plies = play_random_game(n, pieces[k], i % 2);
