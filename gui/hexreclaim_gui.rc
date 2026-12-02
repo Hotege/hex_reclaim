@@ -1,0 +1,4 @@
+/* Resources of the Windows program: the manifest only. 24 is RT_MANIFEST and 1
+   is CREATEPROCESS_MANIFEST_RESOURCE_ID. The numbers are written out so that no
+   header is needed, which keeps this file usable by every resource compiler. */
+1 24 "hexreclaim_gui.manifest"

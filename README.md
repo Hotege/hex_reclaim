@@ -42,6 +42,25 @@ On Windows the parallel module uses the threads of the system (Vista or later), 
 
 The Windows code was tested in 64-bit and 32-bit programs built with MinGW-w64 GCC 13 and run under Wine, not on Windows itself. The library has not been built with Microsoft's compiler yet.
 
+### Desktop program
+
+`gui/` holds `hexreclaim_gui`, a Windows program that plays the game in a window. It uses the Win32 API only, so it needs nothing besides the compiler and the system's own libraries (Windows Vista or later). The text of its window is in Chinese.
+
+- **Modes.** A person against the computer, who may move first, second or by chance, or two people at one screen. A new game, with its board radius `n` and pieces `m`, is started from the dialog of the *游戏 → 新对局* menu (Ctrl+N); it also sets how long the computer thinks about a move, from half a second to 30 seconds. The program starts with a game on radius 3 with 4 pieces each.
+- **Computer.** The tree search of this library (UCT, random playouts that favor long sweeps, proofs of won and lost positions), with its threads sharing one tree, on a thread of its own so that the window stays responsive. With one processor fewer than the machine has, from three on. It shows what it found out after its move: a win rate, or that it has proven a win or a loss.
+- **Moves.** Click an empty cell to place a piece. Click a piece of yours to choose it: its six rays are drawn, each ending in a circle with the number of cells that the sweep would claim. Click a cell of a ray, or its circle, to sweep. A direction that is blocked at the first cell has its circle inside the piece's own cell. A right click or Esc lets go of the piece. Ctrl+Z takes back a move; against the computer, a move and its answer. The cells that the last move changed have a gold outline.
+
+Build it with MinGW-w64 and the Makefile, which makes `build/hexreclaim_gui.exe` when the compiler targets Windows (`make gui`, or as part of `make`), or with CMake, which does so on Windows unless `-DHEXRECLAIM_BUILD_GUI=OFF`:
+
+```sh
+make gui CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar     # cross build
+cmake -S . -B build/cmake && cmake --build build/cmake --config Release   # on Windows
+```
+
+A resource compiler (`windres`, or `rc` of Visual Studio) embeds the manifest, which turns on visual styles and sharp drawing on high-dpi screens. With Microsoft's compiler, the source must be read as UTF-8; the CMake file passes `/utf-8`.
+
+What the program does besides drawing and handling events is in `gui/hrgui_core.c`, which does not depend on Windows: the geometry of the board on the screen, the translation of clicks into moves, the rules of undo, and the cells that a move changed. `tests/test_gui_core.c` tests it on every system. The window itself has been compiled with MinGW-w64 GCC 13 without warnings under `-Wall -Wextra -Wpedantic` and linked, but not run: neither Windows nor a working Wine was available. It has not been built with Microsoft's compiler.
+
 ### Larger boards
 
 As built above, the library handles boards of radius up to 8 and up to 255 pieces per player. The limit is the macro `HR_MAX_RADIUS`, which may be set to any integer from 8 to 55 when the library is compiled; with more than 8, a player may have up to 65535 pieces.
@@ -365,4 +384,5 @@ Separate `hr_game` and `hr_pos` objects are independent of each other, and any n
 - `tests/test_sim.c` tests the simulation layer: the cell sets stay consistent, actions lead to exactly the positions the legal moves lead to, sampled moves of both policies follow the documented distributions, playouts agree with move-by-move play in both stopping modes, and the position hash spreads well and separates the positions of many random games.
 - `tests/test_mcts.c` tests the tree search: visit counts, win counts and proofs are consistent throughout the tree; proven results agree with an exhaustive solver on the radius-1 board and on radius-2 endgames; with a transposition table only equal positions share children; searches are reproducible and play out games as told; after a move, exactly the part of the tree below the new position survives; one thread sharing a search grows the same tree as `hr_mcts_run`; and the search beats random play.
 - `tests/test_solve.c` tests the exhaustive solver against a plain search of every line, on all of radius 1 and on radius-2 endgames, and checks its results against each other, under symmetry and against the tree search. It runs for about a minute.
+- `tests/test_gui_core.c` tests the part of the [desktop program](#desktop-program) that does not depend on Windows: cells fit their rectangle and every pixel inside a cell leads back to it; every legal move of random games on radius 1–8 is made by the clicks that the program draws for it, and no other click makes a move; undo returns to where a person is to move, to the position that the moves lead to; the cells that each move changed are those of a replay; and whole games are played with the computer's side taken from the tree search.
 - `tests/test_parallel.c` tests that random games give the same counts with any number of threads, that searches run side by side do what they do alone, that their statistics add up, and that their proofs agree with the solver. Trees that several threads grow are checked for consistency after every run and move, and their proofs against the solver. It is meant to be run under ThreadSanitizer as well.

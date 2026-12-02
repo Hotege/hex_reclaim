@@ -10,6 +10,11 @@
 # With a multi-configuration generator, such as that of Visual Studio, add
 # --config Release to the second command and -C Release to the third.
 #
+# On Windows, the desktop program hexreclaim_gui is built as well, see the
+# README; turn it off with -DHEXRECLAIM_BUILD_GUI=OFF. A resource compiler is
+# needed for its manifest; the program still builds without one, but then it
+# is not aware of high-dpi screens through the manifest.
+#
 # To use the library from another CMake project, add this directory with
 # add_subdirectory() and link to hexreclaim::hexreclaim.
 
@@ -29,6 +34,8 @@ endif()
 option(HEXRECLAIM_BUILD_EXAMPLES "Build the example programs"
   ${HEXRECLAIM_TOP_LEVEL})
 option(HEXRECLAIM_BUILD_TESTS "Build the test programs"
+  ${HEXRECLAIM_TOP_LEVEL})
+option(HEXRECLAIM_BUILD_GUI "Build the Windows desktop program"
   ${HEXRECLAIM_TOP_LEVEL})
 set(HEXRECLAIM_MAX_RADIUS "" CACHE STRING
   "Largest board radius, 8 to 55; empty for the default of 8")
@@ -84,6 +91,15 @@ if(HEXRECLAIM_BUILD_EXAMPLES)
   endforeach()
 endif()
 
+# What the desktop program does besides drawing and event handling. It does not
+# depend on Windows, so it is built, and tested, everywhere.
+if(HEXRECLAIM_BUILD_TESTS OR (HEXRECLAIM_BUILD_GUI AND WIN32))
+  add_library(hexreclaim_gui_core STATIC gui/hrgui_core.c)
+  target_include_directories(hexreclaim_gui_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/gui)
+  target_link_libraries(hexreclaim_gui_core PUBLIC hexreclaim)
+endif()
+
 if(HEXRECLAIM_BUILD_TESTS)
   enable_testing()
   # When cross compiling, set CMAKE_CROSSCOMPILING_EMULATOR (to wine, say) for
@@ -93,4 +109,28 @@ if(HEXRECLAIM_BUILD_TESTS)
     target_link_libraries(${name} PRIVATE hexreclaim)
     add_test(NAME ${name} COMMAND ${name})
   endforeach()
+  add_executable(test_gui_core tests/test_gui_core.c)
+  target_link_libraries(test_gui_core PRIVATE hexreclaim_gui_core)
+  add_test(NAME test_gui_core COMMAND test_gui_core)
+endif()
+
+if(HEXRECLAIM_BUILD_GUI AND WIN32)
+  set(hexreclaim_gui_sources gui/hexreclaim_gui.c)
+  # The resources hold the manifest: visual styles and high-dpi awareness.
+  include(CheckLanguage)
+  check_language(RC)
+  if(CMAKE_RC_COMPILER)
+    enable_language(RC)
+    list(APPEND hexreclaim_gui_sources gui/hexreclaim_gui.rc)
+  endif()
+  # WIN32 makes it a program with windows and without a console.
+  add_executable(hexreclaim_gui WIN32 ${hexreclaim_gui_sources})
+  target_include_directories(hexreclaim_gui PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gui)
+  target_link_libraries(hexreclaim_gui PRIVATE hexreclaim_gui_core user32 gdi32)
+  if(MSVC)
+    # The source holds UTF-8 text, which Microsoft's compiler must be told.
+    target_compile_options(hexreclaim_gui PRIVATE /utf-8)
+    target_compile_definitions(hexreclaim_gui PRIVATE _CRT_SECURE_NO_WARNINGS)
+  endif()
 endif()

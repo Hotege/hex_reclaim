@@ -30,10 +30,20 @@ LIB   := $(BUILD)/libhexreclaim.a
 OBJS  := $(BUILD)/hexreclaim.o $(BUILD)/hexreclaim_mcts.o \
          $(BUILD)/hexreclaim_solve.o $(BUILD)/hexreclaim_parallel.o
 TESTS := $(patsubst %,$(BUILD)/%$(EXE),test_hexreclaim test_sim test_mcts \
-                                        test_solve test_parallel)
-PROGS := $(patsubst %,$(BUILD)/%$(EXE),play mc solve) $(TESTS)
+                                        test_solve test_parallel test_gui_core)
+# The part of the Windows program that does not depend on Windows, built and
+# tested everywhere. The program itself is built only for Windows targets.
+GUI_CORE := $(BUILD)/hrgui_core.o
+ifeq ($(EXE),.exe)
+# The resource compiler that goes with the C compiler, e.g. for a cross build.
+WINDRES ?= $(if $(findstring gcc,$(CC)),$(subst gcc,windres,$(CC)),windres)
+GUI     := $(BUILD)/hexreclaim_gui$(EXE)
+else
+GUI     :=
+endif
+PROGS := $(patsubst %,$(BUILD)/%$(EXE),play mc solve) $(GUI) $(TESTS)
 
-.PHONY: all test clean
+.PHONY: all test clean gui
 
 all: $(LIB) $(PROGS)
 
@@ -85,6 +95,30 @@ $(BUILD)/test_solve$(EXE): tests/test_solve.c $(LIB) include/hexreclaim.h \
 		include/hexreclaim_mcts.h include/hexreclaim_solve.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(LIB) $(LDLIBS) -o $@
 
+$(GUI_CORE): gui/hrgui_core.c gui/hrgui_core.h include/hexreclaim.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/test_gui_core$(EXE): tests/test_gui_core.c $(GUI_CORE) $(LIB) \
+		gui/hrgui_core.h include/hexreclaim.h include/hexreclaim_mcts.h
+	$(CC) $(CPPFLAGS) -Igui $(CFLAGS) $(LDFLAGS) $< $(GUI_CORE) $(LIB) \
+		$(LDLIBS) -o $@
+
+# Windows only: the resources hold the manifest (high-dpi, visual styles).
+$(BUILD)/hexreclaim_gui_res.o: gui/hexreclaim_gui.rc gui/hexreclaim_gui.manifest \
+		| $(BUILD)
+	$(WINDRES) -O coff -I gui $< -o $@
+
+# -mwindows makes it a GUI program without a console window. The source must
+# be read as UTF-8, which GCC does unless told otherwise.
+$(BUILD)/hexreclaim_gui$(EXE): gui/hexreclaim_gui.c $(GUI_CORE) \
+		$(BUILD)/hexreclaim_gui_res.o $(LIB) gui/hrgui_core.h \
+		include/hexreclaim.h include/hexreclaim_mcts.h \
+		include/hexreclaim_parallel.h
+	$(CC) $(CPPFLAGS) -Igui $(CFLAGS) $(LDFLAGS) -mwindows $< $(GUI_CORE) \
+		$(BUILD)/hexreclaim_gui_res.o $(LIB) $(LDLIBS) -luser32 -lgdi32 -o $@
+
+gui: $(GUI)
+
 $(BUILD)/test_parallel$(EXE): tests/test_parallel.c tests/tree_check.h $(LIB) \
 		include/hexreclaim.h include/hexreclaim_mcts.h \
 		include/hexreclaim_parallel.h include/hexreclaim_solve.h
@@ -96,6 +130,7 @@ test: $(TESTS)
 	$(RUN) ./$(BUILD)/test_mcts$(EXE)
 	$(RUN) ./$(BUILD)/test_solve$(EXE)
 	$(RUN) ./$(BUILD)/test_parallel$(EXE)
+	$(RUN) ./$(BUILD)/test_gui_core$(EXE)
 
 clean:
 	rm -rf $(BUILD)
