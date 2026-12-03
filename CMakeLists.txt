@@ -11,9 +11,11 @@
 # --config Release to the second command and -C Release to the third.
 #
 # On Windows, the desktop program hexreclaim_gui is built as well, see the
-# README; turn it off with -DHEXRECLAIM_BUILD_GUI=OFF. A resource compiler is
-# needed for its manifest; the program still builds without one, but then it
-# is not aware of high-dpi screens through the manifest.
+# README; turn it off with -DHEXRECLAIM_BUILD_GUI=OFF. Its manifest, which turns
+# on visual styles and high-dpi awareness, is merged by the linker with
+# Microsoft's tools and embedded by the resource compiler with MinGW-w64; if
+# there is none, the program still builds, and asks the system for high-dpi
+# awareness at run time.
 #
 # To use the library from another CMake project, add this directory with
 # add_subdirectory() and link to hexreclaim::hexreclaim.
@@ -116,12 +118,19 @@ endif()
 
 if(HEXRECLAIM_BUILD_GUI AND WIN32)
   set(hexreclaim_gui_sources gui/hexreclaim_gui.c)
-  # The resources hold the manifest: visual styles and high-dpi awareness.
-  include(CheckLanguage)
-  check_language(RC)
-  if(CMAKE_RC_COMPILER)
-    enable_language(RC)
-    list(APPEND hexreclaim_gui_sources gui/hexreclaim_gui.rc)
+  if(MSVC)
+    # CMake gives a manifest among the sources to the manifest tool, which merges
+    # it with the one that the linker makes. A manifest in a resource file
+    # would be a second resource 1: error CVT1100, duplicate resource.
+    list(APPEND hexreclaim_gui_sources gui/hexreclaim_gui.manifest)
+  else()
+    # MinGW-w64: the resource file embeds the manifest.
+    include(CheckLanguage)
+    check_language(RC)
+    if(CMAKE_RC_COMPILER)
+      enable_language(RC)
+      list(APPEND hexreclaim_gui_sources gui/hexreclaim_gui.rc)
+    endif()
   endif()
   # WIN32 makes it a program with windows and without a console.
   add_executable(hexreclaim_gui WIN32 ${hexreclaim_gui_sources})

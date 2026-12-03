@@ -57,9 +57,9 @@ make gui CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar     # cross build
 cmake -S . -B build/cmake && cmake --build build/cmake --config Release   # on Windows
 ```
 
-A resource compiler (`windres`, or `rc` of Visual Studio) embeds the manifest, which turns on visual styles and sharp drawing on high-dpi screens. With Microsoft's compiler, the source must be read as UTF-8; the CMake file passes `/utf-8`.
+The manifest `gui/hexreclaim_gui.manifest` turns on visual styles and sharp drawing on high-dpi screens. With MinGW-w64, `windres` embeds it through `gui/hexreclaim_gui.rc`. With Microsoft's toolchain the linker makes a manifest of its own, so the resource file must not be used (it would give error CVT1100, duplicate resource): CMake gives the manifest file to the linker, which merges it, and in a Visual Studio project of your own you add `hexreclaim_gui.manifest` to the inputs of the manifest tool. The source must be read as UTF-8, which the CMake file asks Microsoft's compiler for with `/utf-8`; in a project of your own, add that option. Without the manifest the program still runs: it asks the system for high-dpi awareness itself.
 
-What the program does besides drawing and handling events is in `gui/hrgui_core.c`, which does not depend on Windows: the geometry of the board on the screen, the translation of clicks into moves, the rules of undo, and the cells that a move changed. `tests/test_gui_core.c` tests it on every system. The window itself has been compiled with MinGW-w64 GCC 13 without warnings under `-Wall -Wextra -Wpedantic` and linked, but not run: neither Windows nor a working Wine was available. It has not been built with Microsoft's compiler.
+What the program does besides drawing and handling events is in `gui/hrgui_core.c`, which does not depend on Windows: the geometry of the board on the screen, the translation of clicks into moves, the rules of undo, and the cells that a move changed. `tests/test_gui_core.c` tests it on every system. The window itself has been compiled with MinGW-w64 GCC 13 without warnings under `-Wall -Wextra -Wpedantic` and linked, but not run: neither Windows nor a working Wine was available. With Microsoft's compiler (Visual Studio, x64) its code compiles; the build was first reported to stop at the manifest, which is fixed as described above, and has not been run.
 
 ### Larger boards
 

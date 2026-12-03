@@ -1,4 +1,16 @@
-/* Resources of the Windows program: the manifest only. 24 is RT_MANIFEST and 1
-   is CREATEPROCESS_MANIFEST_RESOURCE_ID. The numbers are written out so that no
-   header is needed, which keeps this file usable by every resource compiler. */
+/* Resources of the Windows program: the manifest only.
+ *
+ * This file is for resource compilers that are not Microsoft's, namely the
+ * windres of MinGW-w64, which the Makefile and CMake use. With Microsoft's
+ * toolchain the linker makes a manifest of its own and embeds it as resource 1,
+ * so that another one here fails with CVT1100 "duplicate resource". There the
+ * manifest file is given to the linker instead, which merges it: CMake does so
+ * when the file is among the sources of the program, and a Visual Studio
+ * project of your own can add it as an input of the manifest tool. Do not add
+ * this file to such a project; if it is, it adds nothing.
+ *
+ * 24 is RT_MANIFEST and 1 is CREATEPROCESS_MANIFEST_RESOURCE_ID.
+ */
+#ifdef __MINGW32__
 1 24 "hexreclaim_gui.manifest"
+#endif
