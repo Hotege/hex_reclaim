@@ -609,7 +609,7 @@ static void make_note(bool with_estimate)
     if (m.type == HR_PLACE)
         format(text, 200, L"%ls 落子 (%d, %d)", who, m.at.q, m.at.r);
     else
-        format(text, 200, L"%ls 从 (%d, %d) 向%ls扫略，占 %d 格", who, m.at.q,
+        format(text, 200, L"%ls 从 (%d, %d) 向%ls扫掠，占 %d 格", who, m.at.q,
                m.at.r, DIR_NAME[m.dir], last_changed_count());
 
     if (with_estimate) {
@@ -674,11 +674,11 @@ static void make_status(wchar_t *top, wchar_t *bottom, size_t n)
         format(bottom, n, L"%ls", g_hint);
     } else if (g_session.selected >= 0) {
         format(bottom, n,
-               L"轮到 %ls：点击射线上的格子或数字圆点扫略，右键 / Esc 取消选择",
+               L"轮到 %ls：点击射线上的格子或数字圆点扫掠，右键 / Esc 取消选择",
                who);
     } else {
         format(bottom, n,
-               L"轮到 %ls：点击空格落子，或点击己方棋子后选择方向扫略", who);
+               L"轮到 %ls：点击空格落子，或点击己方棋子后选择方向扫掠", who);
     }
 }
 
@@ -1328,7 +1328,7 @@ static void show_rules(void)
         L"\n"
         L"每回合二选一：\n"
         L"  1. 落子：把手中一个棋子放到一个空格上。这一格最终归你。\n"
-        L"  2. 扫略：选一个己方盘上棋子，从六个方向中选一个滑出去，"
+        L"  2. 扫掠：选一个己方盘上棋子，从六个方向中选一个滑出去，"
         L"直到碰到边界、已占领的格子或其他棋子，停在障碍前一格。"
         L"起点和扫过的格子归你，棋子回到手中。第一格就被挡住的方向也可以选，"
         L"此时只占起点。\n"
@@ -1339,7 +1339,7 @@ static void show_rules(void)
         L"操作：\n"
         L"  · 点击空格：落子。\n"
         L"  · 点击己方棋子：选中，显示六个方向的射线；点击射线上的格子"
-        L"（或末端的数字圆点）即向该方向扫略，数字是将占的格数。\n"
+        L"（或末端的数字圆点）即向该方向扫掠，数字是将占的格数。\n"
         L"  · 被挡住的方向，圆点画在棋子自身的格子里。\n"
         L"  · 右键或 Esc：取消选择。  Ctrl+Z：悔棋。  Ctrl+N：新对局。",
         L"游戏规则与操作", MB_OK | MB_ICONINFORMATION);
@@ -1529,7 +1529,7 @@ static void on_click(int x, int y)
         return;
     case HRG_CLICK_NO_PIECES:
         format(g_hint, 160,
-               L"手中没有棋子了：请点击盘上的己方棋子，选择方向扫略");
+               L"手中没有棋子了：请点击盘上的己方棋子，选择方向扫掠");
         break;
     default:
         break;
