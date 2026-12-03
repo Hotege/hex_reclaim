@@ -1,0 +1,13 @@
+.gradle/
+.idea/
+*.iml
+build/
+app/build/
+app/.cxx/
+local.properties
+captures/
+
+# Signing keys never belong in the repository.
+*.jks
+*.keystore
+keystore.properties

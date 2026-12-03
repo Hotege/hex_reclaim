@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#FF1B1F24</color>
+    <color name="cell_empty">#FF343B45</color>
+    <color name="cell_ray">#FF5C6878</color>
+    <color name="player0">#FFE8893C</color>
+    <color name="player1">#FF4A9BE0</color>
+    <color name="selection">#FFF2F4F7</color>
+    <color name="last_move">#FFFFD54A</color>
+</resources>

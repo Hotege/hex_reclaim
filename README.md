@@ -70,6 +70,10 @@ With Microsoft's compiler, add `/DHR_MAX_RADIUS=20`.
 - **Search.** A large board has many moves, 1261 at the start with radius 20, and each random game on it is long. The same number of iterations, or the same time, therefore achieves far less than on a small board.
 - The exhaustive solver is limited to radius 2 either way.
 
+## Android app
+
+The directory [android](android/README.md) holds an Android Studio project that builds the game as an app, with this library as its native part.
+
 ## Two layers
 
 | Type | What it is | Use it for |

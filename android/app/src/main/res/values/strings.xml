@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">hex_reclaim</string>
+
+    <string name="new_game">New game</string>
+    <string name="undo">Undo</string>
+    <string name="claim_own_cell">Claim here</string>
+    <string name="rules">Rules</string>
+    <string name="start">Start</string>
+
+    <string name="player0">Orange</string>
+    <string name="player1">Blue</string>
+    <string name="name_you">%1$s (you)</string>
+    <string name="name_computer">%1$s (computer)</string>
+    <string name="player_summary">%1$s\nCells %2$d · In hand %3$d</string>
+
+    <string name="your_turn">Your turn</string>
+    <string name="thinking">The computer is thinking…</string>
+    <string name="computer_turn">Computer to move (tap the board)</string>
+    <string name="to_move">%1$s to move</string>
+    <string name="wins">%1$s wins %2$d : %3$d</string>
+
+    <string name="no_piece_in_hand">No piece in hand: tap one of your pieces to sweep.</string>
+    <string name="estimate">Computer\'s winning estimate %1$d%% · %2$d playouts</string>
+    <string name="computer_wins_for_sure">The computer has found a forced win.</string>
+    <string name="you_can_force_a_win">With best play you can force a win.</string>
+    <string name="search_failed">The computer could not search (out of memory?).</string>
+
+    <string name="you_first">Against the computer, you move first</string>
+    <string name="computer_first">Against the computer, it moves first</string>
+    <string name="random_first">Against the computer, random order</string>
+    <string name="two_players">Two players on this device</string>
+    <string name="radius">Board radius</string>
+    <string name="radius_item">%1$d (%2$d cells)</string>
+    <string name="pieces">Pieces per player</string>
+    <string name="think_time">Computer\'s time per move</string>
+    <string name="seconds_item">%1$s s</string>
+
+    <string name="rules_text">Two players claim cells of a hexagonal board. Orange moves first.\n\nOn your turn, do one of these:\n• Place a piece from your hand on an empty cell.\n• Sweep with one of your pieces on the board in one of six directions. It travels until the edge, a claimed cell or another piece. The starting cell and all cells passed become yours, and the piece returns to your hand. If the first cell is already blocked, you claim only the starting cell.\n\nThe game ends when no cell is empty. Cells under pieces count for their owners. More cells wins.\n\nHow to play here: tap an empty cell to place. Tap your piece to select it, then tap a lit cell or a dot to sweep; the number is the cells you will claim. “Claim here” claims just the piece\'s cell when one direction is blocked.</string>
+</resources>

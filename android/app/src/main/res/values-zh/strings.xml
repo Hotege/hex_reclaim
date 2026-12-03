@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">hex_reclaim</string>
+
+    <string name="new_game">新对局</string>
+    <string name="undo">悔棋</string>
+    <string name="claim_own_cell">原地占领</string>
+    <string name="rules">规则</string>
+    <string name="start">开始</string>
+
+    <string name="player0">橙方</string>
+    <string name="player1">蓝方</string>
+    <string name="name_you">%1$s（你）</string>
+    <string name="name_computer">%1$s（电脑）</string>
+    <string name="player_summary">%1$s\n占格 %2$d · 手中 %3$d</string>
+
+    <string name="your_turn">轮到你</string>
+    <string name="thinking">电脑思考中…</string>
+    <string name="computer_turn">轮到电脑（点一下棋盘）</string>
+    <string name="to_move">轮到%1$s</string>
+    <string name="wins">%1$s胜 %2$d : %3$d</string>
+
+    <string name="no_piece_in_hand">手中没有棋子：请点己方棋子进行扫略。</string>
+    <string name="estimate">电脑估计自己胜率 %1$d%% · 模拟 %2$d 次</string>
+    <string name="computer_wins_for_sure">电脑已算出必胜。</string>
+    <string name="you_can_force_a_win">按最优下法，你有必胜走法。</string>
+    <string name="search_failed">电脑无法搜索（内存不足？）。</string>
+
+    <string name="you_first">人机对弈，你先手</string>
+    <string name="computer_first">人机对弈，电脑先手</string>
+    <string name="random_first">人机对弈，随机先后</string>
+    <string name="two_players">双人对弈（同一设备轮流）</string>
+    <string name="radius">棋盘半径</string>
+    <string name="radius_item">%1$d（%2$d 格）</string>
+    <string name="pieces">每方棋子数</string>
+    <string name="think_time">电脑每步思考时间</string>
+    <string name="seconds_item">%1$s 秒</string>
+
+    <string name="rules_text">两人在六边形棋盘上占格子，橙方先行。\n\n每回合二选一：\n• 落子：把手中一个棋子放到空格上。\n• 扫略：选一个己方盘上棋子，朝六个方向之一扫出去，直到碰到边界、已占领的格子或其他棋子。起点和扫过的格子归你，棋子回到手中。第一格就被挡住时，只占起点。\n\n没有空格时对局结束，压着棋子的格子归棋子主人，占格多者胜。\n\n操作：点空格落子；点己方棋子选中，再点高亮格或圆点扫略，数字是将占的格数。有方向被挡住时，可按“原地占领”只占棋子所在格。</string>
+</resources>
